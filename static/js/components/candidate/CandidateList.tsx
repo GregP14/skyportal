@@ -66,6 +66,7 @@ import FilterCandidateList from "./FilterCandidateList";
 import ScanningPageCandidateAnnotations from "./ScanningPageCandidateAnnotations";
 import AddClassificationsScanningPage from "./AddClassificationsScanningPage";
 import CandidatePlugins from "./CandidatePlugins";
+import CandidateScanBadge from "./CandidateScanBadge";
 import CandidatesSkymap from "./CandidatesSkymap";
 import MovingObjectCandidate from "./MovingObjectCandidate";
 import { surveyOf } from "./candidateSurvey";
@@ -544,6 +545,7 @@ const CandidateInfo = ({
         />
       </InfoRow>
       <CandidatePlugins candidate={candidate} />
+      <CandidateScanBadge key={candidate.id} objID={candidate.id} />
       <Box
         data-testid="tour-candidate-classifications"
         sx={{
