@@ -1,3 +1,5 @@
+import os
+
 from tornado.ioloop import IOLoop
 
 from baselayer.app.access import auth_or_token
@@ -17,9 +19,10 @@ class CandidateScanHandler(BaseHandler):
         ---
         summary: Scan a candidate with the vision model
         description: >
-            Look at the new, reference and difference cutouts, the light curve
-            and the broker score of a candidate, and return a score, the defects
-            seen, a short justification and a suggested action. Nothing is saved.
+            Look at the new, reference and difference cutouts, the light curve,
+            auto-annotations, and the broker score of a candidate, and return a
+            score, the defects seen, a short justification and a suggested action.
+            Nothing is saved.
         tags:
           - candidates
         parameters:
@@ -34,8 +37,12 @@ class CandidateScanHandler(BaseHandler):
               application/json:
                 schema: Success
         """
-        if not is_enabled(cfg):
-            return self.error("No assistant is configured on this instance.")
+        has_env_vlm = bool(
+            os.environ.get("SCANNING_LOCAL_BASE_URL")
+            or os.environ.get("SCANNING_LLM_BASE_URL")
+        )
+        if not is_enabled(cfg) and not has_env_vlm:
+            return self.error("No assistant or vision model is configured on this instance.")
 
         async with self.AsyncSession() as session:
             inputs = await load_candidate_inputs(session, obj_id, session.user_or_token)
@@ -44,8 +51,9 @@ class CandidateScanHandler(BaseHandler):
 
         try:
             result = await IOLoop.current().run_in_executor(
-                None, lambda: scan(inputs, cfg["app.assistant"])
+                None, lambda: scan(inputs, cfg.get("app.assistant"))
             )
         except ScanError as exc:
             return self.error(str(exc))
+
         return self.success(data=result)

@@ -1,210 +1,834 @@
-"""Second-pass scan of a candidate: the LLM reads the images, the code scores."""
+"""Multimodal AI candidate scanning utilities for SkyPortal.
+
+Loads cutout thumbnails (new, ref, sub), photometry light curves, auto-annotations,
+and broker scores (drb), queries a vision-language model (local for private streams
+such as GRAMMA/ZTF partnership, or remote OpenAI-compatible endpoints such as NRP
+for public alerts), and computes a deterministic quality score and action recommendation.
+"""
+
+from __future__ import annotations
 
 import base64
+import io
 import json
 import math
-import mimetypes
+import os
 import re
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urljoin, urlparse
 
 import requests
+from PIL import Image, UnidentifiedImageError
 
-from .assistant import chat_payload
-
-IMAGE_TYPES = ("new", "ref", "sub")
-DEFECTS = ("hot_pixel", "saturation", "cosmic_ray", "bad_subtraction", "misalignment")
-
-# Score = W_DRB * drb + (1 - W_DRB) * image quality. To be tuned with an astronomer.
-W_DRB = 0.5
-CLEAN_QUALITY = 1.0
-UNCLEAR_QUALITY = 0.2
-DEFECT_PENALTY = 0.15
-SAVE_ABOVE = 0.75
-REJECT_BELOW = 0.35
-
-PROMPT = """You help an astronomer scan transient candidates. You get the new, \
-reference and difference (sub) cutouts of one alert, a light-curve summary and the \
-broker's real/bogus score (drb). Judge only what you see; do not give a probability.
-
-Answer with one JSON object and nothing else:
-{"clean_point_source": true or false,
- "defects": [any of "hot_pixel", "saturation", "cosmic_ray", "bad_subtraction", "misalignment"],
- "justification": "two sentences at most"}
-
-clean_point_source is true only if the sub image shows a single point-like source at \
-its center with no residual pattern."""
-
+ALLOWED_DEFECTS = (
+    "hot_pixel",
+    "saturation",
+    "cosmic_ray",
+    "bad_subtraction",
+    "misalignment",
+)
+REQUIRED_THUMBNAIL_TYPES = ("new", "ref", "sub")
+DEFAULT_PRIVATE_KEYWORDS = (
+    "gramma",
+    "private",
+    "ztf-private",
+    "partnership",
+    "caltech",
+)
 
 class ScanError(Exception):
-    """A scan that cannot be completed; the message is safe to show the user."""
+    """Base exception raised when candidate scanning fails."""
 
 
-def _finite(x):
-    return isinstance(x, (int, float)) and math.isfinite(x)
+class PrivacyViolationError(ScanError):
+    """Raised when private alert data would be sent to a non-local LLM endpoint."""
 
 
-def encode_image(path):
-    """A data URL for the image at `path`, or None if it cannot be read."""
+@dataclass(frozen=True)
+class ScoringPolicy:
+    """Configurable weights and decision thresholds for deterministic candidate scoring."""
+
+    drb_weight: float = 0.5
+    image_weight: float = 0.5
+    clean_base_score: float = 1.0
+    unclean_base_score: float = 0.2
+    defect_penalty: float = 0.15
+    save_threshold: float = 0.75
+    reject_threshold: float = 0.35
+    renormalize_when_drb_missing: bool = True
+
+
+@dataclass(frozen=True)
+class LLMProviderConfig:
+    """Connection settings for an OpenAI-compatible multimodal chat endpoint."""
+
+    base_url: str
+    api_key: str
+    model: str
+    local_base_url: str | None = None
+    local_api_key: str = "ollama"
+    local_model: str | None = None
+    timeout: float = 60.0
+    max_tokens: int = 400
+    temperature: float = 0.1
+
+
+ModelCallable = Callable[[list[dict[str, Any]]], str]
+
+
+def _get_field(item: Any, name: str, default: Any = None) -> Any:
+    """Read an attribute or dictionary key uniformly from ORM objects or dicts."""
+    if isinstance(item, dict):
+        return item.get(name, default)
+    return getattr(item, name, default)
+
+
+def is_local_url(url: str) -> bool:
+    """Return True if the target URL points to localhost or a private RFC1918 network."""
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0", "host.docker.internal"}:
+        return True
+    if host.startswith(("10.", "192.168.")) or host.endswith(".local"):
+        return True
+    if host.startswith("172."):
+        parts = host.split(".")
+        if len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
+            return True
+    return False
+
+
+def detect_private_data(
+    *,
+    photometry: list[Any] | None = None,
+    annotations: list[Any] | None = None,
+    passed_filters: list[Any] | None = None,
+    saved_groups: list[Any] | None = None,
+    private_keywords: tuple[str, ...] = DEFAULT_PRIVATE_KEYWORDS,
+) -> tuple[bool, list[str]]:
+    """Check whether a candidate carries private stream metadata (e.g., GRAMMA / Caltech)."""
+    reasons: list[str] = []
+    keywords = tuple(k.lower() for k in private_keywords if k)
+
+    def _check(text: Any, label: str) -> None:
+        if not text:
+            return
+        s = str(text)
+        lowered = s.lower()
+        for kw in keywords:
+            if kw in lowered:
+                reasons.append(f"{label}:{s}")
+                return
+
+    for filt in passed_filters or []:
+        _check(_get_field(filt, "name", filt), "passed_filter")
+
+    for grp in saved_groups or []:
+        _check(_get_field(grp, "name", grp), "saved_group")
+
+    for ann in annotations or []:
+        _check(_get_field(ann, "origin"), "annotation_origin")
+        for grp in _get_field(ann, "groups") or []:
+            _check(_get_field(grp, "name", grp), "annotation_group")
+
+    for point in photometry or []:
+        _check(_get_field(point, "origin"), "photometry_origin")
+        _check(_get_field(point, "instrument_name"), "photometry_instrument")
+        for grp in _get_field(point, "groups") or []:
+            _check(_get_field(grp, "name", grp), "photometry_group")
+
+    unique_reasons = list(dict.fromkeys(reasons))
+    return bool(unique_reasons), unique_reasons
+
+
+def load_llm_config(skyportal_cfg: dict[str, Any] | None = None) -> LLMProviderConfig:
+    """Resolve VLM endpoint configuration from SkyPortal config and environment variables."""
+    if skyportal_cfg is None:
+        try:
+            from baselayer.app.env import load_env
+
+            _, skyportal_cfg = load_env()
+        except Exception:
+            skyportal_cfg = {}
+
+    assistant_cfg = (skyportal_cfg or {}).get("app.assistant") or {}
+    if not isinstance(assistant_cfg, dict):
+        assistant_cfg = {}
+
+    base_url = (
+        os.environ.get("SCANNING_LLM_BASE_URL")
+        or assistant_cfg.get("scanning_base_url")
+        or assistant_cfg.get("base_url")
+        or "https://ellm.nrp-nautilus.io/v1"
+    )
+    api_key = (
+        os.environ.get("SCANNING_LLM_API_KEY")
+        or os.environ.get("NRP_API_KEY")
+        or assistant_cfg.get("scanning_api_key")
+        or assistant_cfg.get("api_key")
+        or ""
+    )
+    model = (
+        os.environ.get("SCANNING_LLM_MODEL")
+        or assistant_cfg.get("scanning_model")
+        or assistant_cfg.get("model")
+        or "qwen2.5-vl"
+    )
+    local_base_url = (
+        os.environ.get("SCANNING_LOCAL_BASE_URL")
+        or assistant_cfg.get("local_base_url")
+        or (base_url if is_local_url(base_url) else None)
+    )
+    local_api_key = (
+        os.environ.get("SCANNING_LOCAL_API_KEY")
+        or assistant_cfg.get("local_api_key")
+        or "ollama"
+    )
+    local_model = (
+        os.environ.get("SCANNING_LOCAL_MODEL")
+        or assistant_cfg.get("local_model")
+        or (model if is_local_url(base_url) else None)
+    )
+
+    return LLMProviderConfig(
+        base_url=str(base_url).rstrip("/"),
+        api_key=str(api_key),
+        model=str(model),
+        local_base_url=str(local_base_url).rstrip("/") if local_base_url else None,
+        local_api_key=str(local_api_key),
+        local_model=str(local_model) if local_model else None,
+        timeout=float(os.environ.get("SCANNING_LLM_TIMEOUT", 60.0)),
+    )
+
+
+def _encode_image_bytes_to_data_uri(raw_bytes: bytes) -> str:
+    """Validate an image buffer with PIL and encode it as a PNG base64 data URI."""
     try:
-        data = Path(path).read_bytes()
-    except (OSError, TypeError):
-        return None
-    mime = mimetypes.guess_type(str(path))[0] or "image/png"
-    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            rgb_img = img.convert("RGB")
+            buf = io.BytesIO()
+            rgb_img.save(buf, format="PNG")
+            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+            return f"data:image/png;base64,{encoded}"
+    except (UnidentifiedImageError, OSError, ValueError) as exc:
+        raise ValueError(f"Invalid or unreadable image payload: {exc}") from exc
 
 
-def summarize_light_curve(points):
-    """Short facts about a light curve, from points {mjd, filter, mag}.
+def _fetch_remote_bytes(
+    public_url: str,
+    *,
+    skyportal_base_url: str | None = None,
+    skyportal_token: str | None = None,
+    timeout: float = 15.0,
+) -> bytes:
+    """Download thumbnail bytes from a public or SkyPortal-relative URL."""
+    parsed = urlparse(public_url)
+    headers: dict[str, str] = {"User-Agent": "skyportal-candidate-scanning/1.0"}
 
-    Uses the filter with the most detections so mixed bands do not blur the peak.
+    if not parsed.scheme:
+        if not skyportal_base_url:
+            raise ValueError(f"Relative thumbnail URL without base URL: {public_url}")
+        resolved_url = urljoin(skyportal_base_url.rstrip("/") + "/", public_url.lstrip("/"))
+        if skyportal_token:
+            headers["Authorization"] = f"token {skyportal_token}"
+    else:
+        resolved_url = public_url
+        if skyportal_base_url and skyportal_token:
+            if urlparse(skyportal_base_url).netloc == parsed.netloc:
+                headers["Authorization"] = f"token {skyportal_token}"
+
+    response = requests.get(resolved_url, headers=headers, timeout=timeout)
+    response.raise_for_status()
+    if not response.content:
+        raise ValueError(f"Empty HTTP body for thumbnail {resolved_url}")
+    return response.content
+
+
+def resolve_thumbnails(
+    thumbnails: list[Any] | dict[str, Any] | None,
+    *,
+    base_dir: str | Path | None = None,
+    skyportal_base_url: str | None = None,
+    skyportal_token: str | None = None,
+    timeout: float = 15.0,
+) -> tuple[dict[str, str], list[str]]:
+    """Load and base64-encode (new, ref, sub) thumbnails from disk, bytes, or public_url.
+
+    Returns (encoded_data_uris_by_type, missing_thumbnail_types).
+    Raises ValueError if none of the required thumbnails can be read.
     """
-    detections = [p for p in points if _finite(p.get("mag")) and _finite(p.get("mjd"))]
+    candidates_by_type: dict[str, Any] = {}
+
+    if isinstance(thumbnails, dict):
+        for k, v in thumbnails.items():
+            t_type = str(k).lower()
+            if t_type in REQUIRED_THUMBNAIL_TYPES:
+                candidates_by_type[t_type] = v
+    elif isinstance(thumbnails, list):
+        for item in thumbnails:
+            t_type = str(_get_field(item, "type", "")).lower()
+            if t_type in REQUIRED_THUMBNAIL_TYPES:
+                candidates_by_type[t_type] = item
+
+    encoded_images: dict[str, str] = {}
+    missing_images: list[str] = []
+    root = Path(base_dir) if base_dir else None
+
+    for t_type in REQUIRED_THUMBNAIL_TYPES:
+        entry = candidates_by_type.get(t_type)
+        if entry is None:
+            missing_images.append(t_type)
+            continue
+
+        raw_bytes: bytes | None = None
+
+        if isinstance(entry, bytes):
+            raw_bytes = entry
+        elif isinstance(entry, (str, Path)):
+            path_obj = Path(entry)
+            if not path_obj.is_absolute() and root is not None:
+                path_obj = root / path_obj
+            if path_obj.is_file():
+                raw_bytes = path_obj.read_bytes()
+        else:
+            direct_bytes = _get_field(entry, "bytes")
+            if isinstance(direct_bytes, bytes):
+                raw_bytes = direct_bytes
+
+            if raw_bytes is None:
+                file_uri = _get_field(entry, "file_uri") or _get_field(entry, "path")
+                if file_uri:
+                    path_obj = Path(str(file_uri))
+                    if not path_obj.is_absolute() and root is not None:
+                        path_obj = root / path_obj
+                    if path_obj.is_file():
+                        raw_bytes = path_obj.read_bytes()
+
+            if raw_bytes is None:
+                public_url = _get_field(entry, "public_url")
+                if public_url:
+                    try:
+                        raw_bytes = _fetch_remote_bytes(
+                            str(public_url),
+                            skyportal_base_url=skyportal_base_url,
+                            skyportal_token=skyportal_token,
+                            timeout=timeout,
+                        )
+                    except Exception:
+                        raw_bytes = None
+
+        if raw_bytes is None:
+            missing_images.append(t_type)
+            continue
+
+        try:
+            encoded_images[t_type] = _encode_image_bytes_to_data_uri(raw_bytes)
+        except ValueError:
+            missing_images.append(t_type)
+
+    if not encoded_images:
+        raise ValueError("No readable cutout thumbnails (new, ref, sub) found for candidate.")
+
+    return encoded_images, missing_images
+
+
+def summarize_photometry(photometry: list[Any] | None) -> str:
+    """Summarize detections, upper limits, amplitude, filters, and rise/fade timing.
+
+    Supports both pre-computed magnitudes (`mag`, `limiting_mag`) and raw flux
+    measurements (`flux`, `fluxerr`, `zp`) as stored in SkyPortal's Photometry model.
+    """
+    if not photometry:
+        return "No photometry points available."
+
+    detections: list[tuple[float, float, str]] = []
+    upper_limits: list[tuple[float, float, str]] = []
+
+    for point in photometry:
+        mjd = _get_field(point, "mjd")
+        if mjd is None:
+            jd = _get_field(point, "jd")
+            if jd is not None:
+                try:
+                    mjd = float(jd) - 2400000.5
+                except (TypeError, ValueError):
+                    mjd = None
+        if mjd is None:
+            continue
+        try:
+            mjd_f = float(mjd)
+        except (TypeError, ValueError):
+            continue
+
+        filt = str(_get_field(point, "filter") or "unknown")
+        mag = _get_field(point, "mag")
+        lim_mag = _get_field(point, "limiting_mag")
+
+        if mag is not None:
+            try:
+                detections.append((mjd_f, float(mag), filt))
+                continue
+            except (TypeError, ValueError):
+                pass
+
+        if lim_mag is not None:
+            try:
+                upper_limits.append((mjd_f, float(lim_mag), filt))
+                continue
+            except (TypeError, ValueError):
+                pass
+
+        # Fallback: convert raw flux + zero point (zp) to AB magnitude
+        flux = _get_field(point, "flux")
+        fluxerr = _get_field(point, "fluxerr")
+        zp_raw = _get_field(point, "zp")
+        try:
+            zp_f = float(zp_raw) if zp_raw is not None else 23.9
+            flux_f = float(flux) if flux is not None else None
+            fluxerr_f = float(fluxerr) if fluxerr is not None else None
+        except (TypeError, ValueError):
+            continue
+
+        if flux_f is not None and flux_f > 0:
+            snr_ok = fluxerr_f is None or fluxerr_f <= 0 or (flux_f / fluxerr_f) >= 3.0
+            if snr_ok:
+                detections.append((mjd_f, zp_f - 2.5 * math.log10(flux_f), filt))
+                continue
+
+        if fluxerr_f is not None and fluxerr_f > 0:
+            upper_limits.append((mjd_f, zp_f - 2.5 * math.log10(5.0 * fluxerr_f), filt))
+
     if not detections:
-        return {"n_detections": 0}
-    counts = {}
-    for p in detections:
-        counts[p["filter"]] = counts.get(p["filter"], 0) + 1
-    main = max(counts, key=counts.get)
-    series = sorted((p for p in detections if p["filter"] == main), key=lambda p: p["mjd"])
-    peak = min(series, key=lambda p: p["mag"])
-    first, last = series[0], series[-1]
-    return {
-        "n_detections": len(detections),
-        "filters": sorted(counts),
-        "main_filter": main,
-        "span_days": round(last["mjd"] - first["mjd"], 2),
-        "peak_mag": round(peak["mag"], 2),
-        "days_first_to_peak": round(peak["mjd"] - first["mjd"], 2),
-        "days_peak_to_last": round(last["mjd"] - peak["mjd"], 2),
-        "amplitude_mag": round(max(p["mag"] for p in series) - peak["mag"], 2),
-        "last_minus_peak_mag": round(last["mag"] - peak["mag"], 2),
-    }
+        if upper_limits:
+            return f"0 detections ({len(upper_limits)} upper limits only)."
+        return "No valid photometry measurements available."
+
+    detections.sort(key=lambda x: x[0])
+    first_mjd, first_mag, _ = detections[0]
+    last_mjd, last_mag, _ = detections[-1]
+    peak_mjd, peak_mag, peak_filt = min(detections, key=lambda x: x[1])
+    faintest_mag = max(d[1] for d in detections)
+    amplitude = faintest_mag - peak_mag
+    duration_days = max(0.0, last_mjd - first_mjd)
+    time_to_peak = max(0.0, peak_mjd - first_mjd)
+    filters = sorted({d[2] for d in detections})
+
+    parts = [
+        f"{len(detections)} detections ({len(upper_limits)} upper limits)",
+        f"filters={','.join(filters)}",
+        f"peak_mag={peak_mag:.2f} ({peak_filt})",
+        f"first_mag={first_mag:.2f}",
+        f"latest_mag={last_mag:.2f}",
+        f"amplitude={amplitude:.2f} mag",
+        f"span={duration_days:.2f} d",
+        f"time_to_peak={time_to_peak:.2f} d",
+    ]
+    return "; ".join(parts)
+
+def summarize_annotations(annotations: list[Any] | None, max_items: int = 8) -> str:
+    """Format broker and filter auto-annotations into a compact context string."""
+    if not annotations:
+        return "No broker/filter auto-annotations."
+
+    lines: list[str] = []
+    for ann in annotations[:max_items]:
+        origin = str(_get_field(ann, "origin") or "unknown")
+        data = _get_field(ann, "data")
+        if isinstance(data, dict) and data:
+            compact_pairs: list[str] = []
+            for k, v in list(data.items())[:6]:
+                if isinstance(v, float):
+                    compact_pairs.append(f"{k}={v:.3g}")
+                elif isinstance(v, (str, int, bool)):
+                    compact_pairs.append(f"{k}={v}")
+            summary_kv = ", ".join(compact_pairs) if compact_pairs else json.dumps(data)[:120]
+            lines.append(f"- {origin}: {summary_kv}")
+        else:
+            lines.append(f"- {origin}")
+
+    return "\n".join(lines)
 
 
-def build_messages(drb, light_curve, images):
-    """The chat messages: the prompt, then facts and the images that exist."""
-    missing = [t for t in IMAGE_TYPES if t not in images]
-    text = f"drb (broker real/bogus score, 0-1): {drb}\nLight curve: {json.dumps(light_curve)}"
-    if missing:
-        text += f"\nMissing cutouts: {', '.join(missing)}."
-    content = [{"type": "text", "text": text}]
-    for image_type in IMAGE_TYPES:
-        if image_type in images:
-            content.append({"type": "text", "text": f"{image_type} image:"})
-            content.append({"type": "image_url", "image_url": {"url": images[image_type]}})
+def build_scanning_messages(
+    *,
+    obj_id: str,
+    encoded_images: dict[str, str],
+    photometry_summary: str,
+    annotations_summary: str,
+    drb: float | None,
+    ra: float | None = None,
+    dec: float | None = None,
+) -> list[dict[str, Any]]:
+    """Build an OpenAI-compatible multimodal chat payload for candidate vetting."""
+    system_prompt = (
+        "You are an expert time-domain astronomy assistant vetting transient alert cutouts "
+        "(new science image, historical reference image, and difference image sub = new - ref). "
+        "Inspect the cutouts carefully to distinguish genuine astrophysical point sources from "
+        "instrumental or subtraction artifacts.\n"
+        "Respond ONLY with a valid JSON object matching this exact schema:\n"
+        "{\n"
+        '  "clean_point_source": boolean,\n'
+        '  "defects": array of strings chosen ONLY from ["hot_pixel", "saturation", '
+        '"cosmic_ray", "bad_subtraction", "misalignment"],\n'
+        '  "justification": string (1-2 concise technical sentences)\n'
+        "}\n"
+        "Do not output a numerical score or markdown commentary outside the JSON object."
+    )
+
+    coords_str = (
+        f"RA={ra:.5f}, Dec={dec:.5f}" if (ra is not None and dec is not None) else "unknown"
+    )
+    drb_str = f"{drb:.4f}" if drb is not None else "unavailable"
+    available_order = [t for t in REQUIRED_THUMBNAIL_TYPES if t in encoded_images]
+
+    user_text = (
+        f"Candidate ID: {obj_id}\n"
+        f"Coordinates: {coords_str}\n"
+        f"Broker real-bogus score (drb): {drb_str}\n"
+        f"Light curve summary: {photometry_summary}\n"
+        f"Auto-annotations:\n{annotations_summary}\n\n"
+        f"Attached cutouts in order: {', '.join(available_order)}."
+    )
+
+    user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
+    for t_type in available_order:
+        user_content.append(
+            {
+                "type": "image_url",
+                "image_url": {"url": encoded_images[t_type]},
+            }
+        )
+
     return [
-        {"role": "system", "content": PROMPT},
-        {"role": "user", "content": content},
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_content},
     ]
 
 
-def call_llm(messages, cfg):
-    """One chat-completions call to the model configured under app.assistant."""
-    headers = {"Content-Type": "application/json"}
-    if cfg.get("api_key"):
-        headers["Authorization"] = f"Bearer {cfg['api_key']}"
-    payload = chat_payload(cfg.get("model") or "", messages, [])
-    try:
-        response = requests.post(
-            f"{cfg['base_url'].rstrip('/')}/chat/completions",
-            headers=headers,
-            json=payload,
-            timeout=cfg.get("request_timeout") or 120,
+def call_multimodal_model(
+    messages: list[dict[str, Any]],
+    *,
+    llm_config: LLMProviderConfig,
+    is_private: bool = False,
+) -> str:
+    """Send multimodal messages to either the local VLM (for private data) or configured endpoint."""
+    if is_private:
+        if not llm_config.local_base_url or not llm_config.local_model:
+            raise PrivacyViolationError(
+                "Candidate contains private stream metadata (e.g., GRAMMA/Caltech), "
+                "but no local VLM endpoint (SCANNING_LOCAL_BASE_URL / SCANNING_LOCAL_MODEL) "
+                "is configured. Refusing to send private data to an external server."
+            )
+        target_url = llm_config.local_base_url
+        target_key = llm_config.local_api_key
+        target_model = llm_config.local_model
+    else:
+        target_url = llm_config.base_url
+        target_key = llm_config.api_key
+        target_model = llm_config.model
+
+    if is_private and not is_local_url(target_url):
+        raise PrivacyViolationError(
+            f"Refusing to send private candidate data to non-local URL: {target_url}"
         )
-        response.raise_for_status()
-        return response.json()["choices"][0]["message"]["content"]
-    except (requests.exceptions.RequestException, KeyError, IndexError, ValueError) as exc:
-        raise ScanError(f"The model request failed: {exc}") from exc
+
+    endpoint = f"{target_url.rstrip('/')}/chat/completions"
+    headers = {"Content-Type": "application/json"}
+    if target_key:
+        headers["Authorization"] = f"Bearer {target_key}"
+
+    payload = {
+        "model": target_model,
+        "messages": messages,
+        "temperature": llm_config.temperature,
+        "max_tokens": llm_config.max_tokens,
+    }
+
+    response = requests.post(
+        endpoint, headers=headers, json=payload, timeout=llm_config.timeout
+    )
+    response.raise_for_status()
+    data = response.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise ValueError(f"Empty choices returned by VLM endpoint {endpoint}")
+    message = choices[0].get("message") or {}
+    content = message.get("content")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError(f"Empty message content returned by VLM endpoint {endpoint}")
+    return content
 
 
-def parse_answer(text):
-    """The model's observations, with anything outside the expected shape dropped."""
-    match = re.search(r"\{.*\}", text or "", re.S)
+def parse_model_response(raw_text: str) -> dict[str, Any]:
+    """Parse and validate the model's JSON observations, ignoring any model-generated score."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("Model returned an empty response.")
+
+    cleaned = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1)
+    elif not cleaned.startswith("{"):
+        brace_match = re.search(r"(\{.*\})", cleaned, flags=re.DOTALL)
+        if brace_match:
+            cleaned = brace_match.group(1)
+
     try:
-        raw = json.loads(match.group(0))
-    except (AttributeError, ValueError):
-        raw = None
-    if not isinstance(raw, dict):
-        raise ScanError("The model did not return a valid JSON answer.")
-    defects = raw.get("defects")
-    defects = defects if isinstance(defects, list) else []
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Model response is not valid JSON: {exc}") from exc
+
+    if not isinstance(parsed, dict):
+        raise ValueError("Model JSON payload must be an object.")
+
+    if "clean_point_source" not in parsed or not isinstance(
+        parsed["clean_point_source"], bool
+    ):
+        raise ValueError("Model JSON must contain boolean field 'clean_point_source'.")
+
+    raw_defects = parsed.get("defects") or []
+    if not isinstance(raw_defects, list):
+        raise ValueError("Model JSON field 'defects' must be a list.")
+
+    filtered_defects: list[str] = []
+    for item in raw_defects:
+        if isinstance(item, str) and item in ALLOWED_DEFECTS and item not in filtered_defects:
+            filtered_defects.append(item)
+
+    justification = str(parsed.get("justification") or "").strip()
+    if not justification:
+        justification = (
+            "Clean point source detected in difference image."
+            if parsed["clean_point_source"]
+            else "Potential instrumental or subtraction artifact detected."
+        )
+
     return {
-        "clean_point_source": raw.get("clean_point_source") is True,
-        "defects": sorted({d for d in defects if d in DEFECTS}),
-        "justification": str(raw.get("justification") or "").strip(),
+        "clean_point_source": parsed["clean_point_source"],
+        "defects": filtered_defects,
+        "justification": justification,
     }
 
 
-def compute_score(drb, answer):
-    """The final score, from drb and the model's observations. The model gives no number."""
-    quality = CLEAN_QUALITY if answer["clean_point_source"] else UNCLEAR_QUALITY
-    quality = min(1.0, max(0.0, quality - DEFECT_PENALTY * len(answer["defects"])))
-    score = quality if not _finite(drb) else W_DRB * drb + (1 - W_DRB) * quality
-    return round(min(1.0, max(0.0, score)), 3)
+def compute_scan_score(
+    *,
+    drb: float | None,
+    clean_point_source: bool,
+    defects: list[str],
+    policy: ScoringPolicy | None = None,
+) -> dict[str, Any]:
+    """Deterministically compute image_quality, unified score, and suggested_action."""
+    pol = policy or ScoringPolicy()
+    base_img = pol.clean_base_score if clean_point_source else pol.unclean_base_score
+    raw_img_quality = base_img - pol.defect_penalty * len(defects)
+    image_quality = max(0.0, min(1.0, raw_img_quality))
 
+    if drb is not None:
+        clamped_drb = max(0.0, min(1.0, float(drb)))
+        total_weight = pol.drb_weight + pol.image_weight
+        if total_weight <= 0:
+            raw_score = image_quality
+        else:
+            raw_score = (
+                pol.drb_weight * clamped_drb + pol.image_weight * image_quality
+            ) / total_weight
+        drb_available = True
+    else:
+        drb_available = False
+        if pol.renormalize_when_drb_missing:
+            raw_score = image_quality
+        else:
+            raw_score = pol.image_weight * image_quality
 
-def suggest_action(score):
-    if score >= SAVE_ABOVE:
-        return "save"
-    if score < REJECT_BELOW:
-        return "reject"
-    return "review"
+    score = round(max(0.0, min(1.0, raw_score)), 4)
+    image_quality = round(image_quality, 4)
 
+    if score >= pol.save_threshold:
+        suggested_action = "save"
+    elif score < pol.reject_threshold:
+        suggested_action = "reject"
+    else:
+        suggested_action = "review"
 
-def scan(inputs, assistant_cfg, llm=call_llm):
-    """Scan one candidate. `inputs` comes from `load_candidate_inputs`."""
-    images = {}
-    for image_type, path in inputs["images"].items():
-        if url := encode_image(path):
-            images[image_type] = url
-    if not images:
-        raise ScanError("No readable new, ref or sub thumbnail for this candidate.")
-
-    drb = inputs["drb"]
-    light_curve = summarize_light_curve(inputs["points"])
-    answer = parse_answer(llm(build_messages(drb, light_curve, images), assistant_cfg))
-    score = compute_score(drb, answer)
     return {
-        "obj_id": inputs["obj_id"],
         "score": score,
-        "drb": drb if _finite(drb) else None,
-        "defects": answer["defects"],
-        "justification": answer["justification"],
-        "suggested_action": suggest_action(score),
-        "missing_images": [t for t in IMAGE_TYPES if t not in images],
+        "image_quality": image_quality,
+        "drb_available": drb_available,
+        "suggested_action": suggested_action,
     }
 
 
-async def load_candidate_inputs(session, obj_id, user_or_token):
-    """The images, light curve and drb of an object, or None if it is not visible."""
-    from ..models import Obj, Photometry, Thumbnail
+def scan_candidate(
+    *,
+    obj_id: str,
+    thumbnails: list[Any] | dict[str, Any] | None,
+    photometry: list[Any] | None = None,
+    annotations: list[Any] | None = None,
+    drb: float | None = None,
+    ra: float | None = None,
+    dec: float | None = None,
+    passed_filters: list[Any] | None = None,
+    saved_groups: list[Any] | None = None,
+    base_dir: str | Path | None = None,
+    skyportal_base_url: str | None = None,
+    skyportal_token: str | None = None,
+    llm_config: LLMProviderConfig | None = None,
+    policy: ScoringPolicy | None = None,
+    model_fn: ModelCallable | None = None,
+) -> dict[str, Any]:
+    """Run the end-to-end multimodal scanning pipeline on a single candidate."""
+    is_private, privacy_reasons = detect_private_data(
+        photometry=photometry,
+        annotations=annotations,
+        passed_filters=passed_filters,
+        saved_groups=saved_groups,
+    )
 
-    obj = await session.scalar(Obj.select(user_or_token).where(Obj.id == obj_id))
+    encoded_images, missing_images = resolve_thumbnails(
+        thumbnails,
+        base_dir=base_dir,
+        skyportal_base_url=skyportal_base_url,
+        skyportal_token=skyportal_token,
+    )
+
+    photometry_summary = summarize_photometry(photometry)
+    annotations_summary = summarize_annotations(annotations)
+    messages = build_scanning_messages(
+        obj_id=obj_id,
+        encoded_images=encoded_images,
+        photometry_summary=photometry_summary,
+        annotations_summary=annotations_summary,
+        drb=drb,
+        ra=ra,
+        dec=dec,
+    )
+
+    if model_fn is not None:
+        raw_response = model_fn(messages)
+    else:
+        cfg = llm_config or load_llm_config()
+        raw_response = call_multimodal_model(
+            messages, llm_config=cfg, is_private=is_private
+        )
+
+    observations = parse_model_response(raw_response)
+    scoring = compute_scan_score(
+        drb=drb,
+        clean_point_source=observations["clean_point_source"],
+        defects=observations["defects"],
+        policy=policy,
+    )
+
+    return {
+        "obj_id": obj_id,
+        "score": scoring["score"],
+        "drb": drb,
+        "drb_available": scoring["drb_available"],
+        "image_quality": scoring["image_quality"],
+        "clean_point_source": observations["clean_point_source"],
+        "defects": observations["defects"],
+        "justification": observations["justification"],
+        "suggested_action": scoring["suggested_action"],
+        "missing_images": missing_images,
+        "is_private": is_private,
+        "privacy_reasons": privacy_reasons,
+        "scoring_policy": asdict(policy or ScoringPolicy()),
+    }
+
+
+def scan(
+    inputs: dict[str, Any],
+    assistant_cfg: dict[str, Any] | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+    """Compatibility wrapper called by CandidateScanHandler with loaded inputs."""
+    if "llm_config" not in kwargs:
+        wrapped_cfg = {"app.assistant": assistant_cfg} if assistant_cfg is not None else None
+        kwargs["llm_config"] = load_llm_config(wrapped_cfg)
+
+    try:
+        return scan_candidate(
+            obj_id=inputs["obj_id"],
+            thumbnails=inputs.get("thumbnails"),
+            photometry=inputs.get("photometry"),
+            annotations=inputs.get("annotations"),
+            drb=inputs.get("drb"),
+            ra=inputs.get("ra"),
+            dec=inputs.get("dec"),
+            passed_filters=inputs.get("passed_filters"),
+            saved_groups=inputs.get("saved_groups"),
+            **kwargs,
+        )
+    except ScanError:
+        raise
+    except (ValueError, requests.RequestException) as exc:
+        raise ScanError(str(exc)) from exc
+
+
+async def load_candidate_inputs(
+    session: Any,
+    obj_id: str,
+    user_or_token: Any,
+) -> dict[str, Any] | None:
+    """Asynchronously load an Obj's thumbnails, photometry, annotations, and ACL-safe metadata."""
+    from skyportal.models import Annotation, Candidate, Filter, Obj, Photometry, Thumbnail
+
+    obj = (
+        await session.scalars(Obj.select(user_or_token).where(Obj.id == obj_id))
+    ).first()
     if obj is None:
         return None
 
-    thumbnails = await session.scalars(
-        Thumbnail.select(user_or_token).where(
-            Thumbnail.obj_id == obj_id, Thumbnail.type.in_(IMAGE_TYPES)
+    thumbnails = (
+        await session.scalars(
+            Thumbnail.select(user_or_token).where(
+                Thumbnail.obj_id == obj_id,
+                Thumbnail.type.in_(REQUIRED_THUMBNAIL_TYPES),
+            )
         )
-    )
-    latest = {}
-    for t in thumbnails:
-        if t.file_uri and (t.type not in latest or t.created_at > latest[t.type].created_at):
-            latest[t.type] = t
+    ).all()
 
-    photometry = await session.scalars(
-        Photometry.select(user_or_token)
-        .where(Photometry.obj_id == obj_id)
-        .order_by(Photometry.mjd)
-    )
-    points = [
-        {"mjd": p.mjd, "filter": p.filter, "mag": p.mag if p.flux is not None else None}
-        for p in photometry
+    photometry = (
+        await session.scalars(
+            Photometry.select(user_or_token)
+            .where(Photometry.obj_id == obj_id)
+            .order_by(Photometry.mjd.asc())
+        )
+    ).all()
+
+    annotations = (
+        await session.scalars(
+            Annotation.select(user_or_token).where(Annotation.obj_id == obj_id)
+        )
+    ).all()
+
+    passed_filters: list[str] = []
+    try:
+        filter_names = (
+            await session.scalars(
+                Filter.select(user_or_token, columns=[Filter.name])
+                .join(Candidate, Candidate.filter_id == Filter.id)
+                .where(Candidate.obj_id == obj_id)
+            )
+        ).all()
+        passed_filters = [str(name) for name in filter_names if name]
+    except Exception:
+        passed_filters = []
+
+    saved_groups = [
+        grp.name for grp in (getattr(obj, "groups", None) or []) if getattr(grp, "name", None)
     ]
+
     return {
         "obj_id": obj.id,
+        "ra": obj.ra,
+        "dec": obj.dec,
         "drb": obj.score,
-        "images": {image_type: t.file_uri for image_type, t in latest.items()},
-        "points": points,
+        "thumbnails": list(thumbnails),
+        "photometry": list(photometry),
+        "annotations": list(annotations),
+        "passed_filters": passed_filters,
+        "saved_groups": saved_groups,
     }

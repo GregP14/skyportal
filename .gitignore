@@ -72,6 +72,9 @@ venv/
 # distribution files (for releases)
 dists/
 
+# Local benchmark datasets (may contain private ZTF/GRAMMA alerts)
+data/benchmark_dataset/
+
 # postgres persistent volume
 data/dbdata/
 
