@@ -969,6 +969,7 @@ def scan(
         )
         kwargs["llm_config"] = load_llm_config(wrapped_cfg)
 
+    kwargs.setdefault("use_triptych", True)
     try:
         return scan_candidate(
             obj_id=inputs["obj_id"],
