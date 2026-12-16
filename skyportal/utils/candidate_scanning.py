@@ -14,9 +14,10 @@ import json
 import math
 import os
 import re
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -37,6 +38,7 @@ DEFAULT_PRIVATE_KEYWORDS = (
     "partnership",
     "caltech",
 )
+
 
 class ScanError(Exception):
     """Base exception raised when candidate scanning fails."""
@@ -230,7 +232,9 @@ def _fetch_remote_bytes(
     if not parsed.scheme:
         if not skyportal_base_url:
             raise ValueError(f"Relative thumbnail URL without base URL: {public_url}")
-        resolved_url = urljoin(skyportal_base_url.rstrip("/") + "/", public_url.lstrip("/"))
+        resolved_url = urljoin(
+            skyportal_base_url.rstrip("/") + "/", public_url.lstrip("/")
+        )
         if skyportal_token:
             headers["Authorization"] = f"token {skyportal_token}"
     else:
@@ -329,7 +333,9 @@ def resolve_thumbnails(
             missing_images.append(t_type)
 
     if not encoded_images:
-        raise ValueError("No readable cutout thumbnails (new, ref, sub) found for candidate.")
+        raise ValueError(
+            "No readable cutout thumbnails (new, ref, sub) found for candidate."
+        )
 
     return encoded_images, missing_images
 
@@ -427,6 +433,7 @@ def summarize_photometry(photometry: list[Any] | None) -> str:
     ]
     return "; ".join(parts)
 
+
 def summarize_annotations(annotations: list[Any] | None, max_items: int = 8) -> str:
     """Format broker and filter auto-annotations into a compact context string."""
     if not annotations:
@@ -443,7 +450,9 @@ def summarize_annotations(annotations: list[Any] | None, max_items: int = 8) -> 
                     compact_pairs.append(f"{k}={v:.3g}")
                 elif isinstance(v, (str, int, bool)):
                     compact_pairs.append(f"{k}={v}")
-            summary_kv = ", ".join(compact_pairs) if compact_pairs else json.dumps(data)[:120]
+            summary_kv = (
+                ", ".join(compact_pairs) if compact_pairs else json.dumps(data)[:120]
+            )
             lines.append(f"- {origin}: {summary_kv}")
         else:
             lines.append(f"- {origin}")
@@ -478,7 +487,9 @@ def build_scanning_messages(
     )
 
     coords_str = (
-        f"RA={ra:.5f}, Dec={dec:.5f}" if (ra is not None and dec is not None) else "unknown"
+        f"RA={ra:.5f}, Dec={dec:.5f}"
+        if (ra is not None and dec is not None)
+        else "unknown"
     )
     drb_str = f"{drb:.4f}" if drb is not None else "unavailable"
     available_order = [t for t in REQUIRED_THUMBNAIL_TYPES if t in encoded_images]
@@ -594,7 +605,11 @@ def parse_model_response(raw_text: str) -> dict[str, Any]:
 
     filtered_defects: list[str] = []
     for item in raw_defects:
-        if isinstance(item, str) and item in ALLOWED_DEFECTS and item not in filtered_defects:
+        if (
+            isinstance(item, str)
+            and item in ALLOWED_DEFECTS
+            and item not in filtered_defects
+        ):
             filtered_defects.append(item)
 
     justification = str(parsed.get("justification") or "").strip()
@@ -745,7 +760,9 @@ def scan(
 ) -> dict[str, Any]:
     """Compatibility wrapper called by CandidateScanHandler with loaded inputs."""
     if "llm_config" not in kwargs:
-        wrapped_cfg = {"app.assistant": assistant_cfg} if assistant_cfg is not None else None
+        wrapped_cfg = (
+            {"app.assistant": assistant_cfg} if assistant_cfg is not None else None
+        )
         kwargs["llm_config"] = load_llm_config(wrapped_cfg)
 
     try:
@@ -773,7 +790,18 @@ async def load_candidate_inputs(
     user_or_token: Any,
 ) -> dict[str, Any] | None:
     """Asynchronously load an Obj's thumbnails, photometry, annotations, and ACL-safe metadata."""
-    from skyportal.models import Annotation, Candidate, Filter, Obj, Photometry, Thumbnail
+    from sqlalchemy.orm import selectinload
+
+    from skyportal.models import (
+        Annotation,
+        Candidate,
+        Filter,
+        Group,
+        Obj,
+        Photometry,
+        Source,
+        Thumbnail,
+    )
 
     obj = (
         await session.scalars(Obj.select(user_or_token).where(Obj.id == obj_id))
@@ -793,6 +821,10 @@ async def load_candidate_inputs(
     photometry = (
         await session.scalars(
             Photometry.select(user_or_token)
+            .options(
+                selectinload(Photometry.groups),
+                selectinload(Photometry.instrument),
+            )
             .where(Photometry.obj_id == obj_id)
             .order_by(Photometry.mjd.asc())
         )
@@ -800,7 +832,9 @@ async def load_candidate_inputs(
 
     annotations = (
         await session.scalars(
-            Annotation.select(user_or_token).where(Annotation.obj_id == obj_id)
+            Annotation.select(user_or_token)
+            .options(selectinload(Annotation.groups))
+            .where(Annotation.obj_id == obj_id)
         )
     ).all()
 
@@ -817,18 +851,73 @@ async def load_candidate_inputs(
     except Exception:
         passed_filters = []
 
-    saved_groups = [
-        grp.name for grp in (getattr(obj, "groups", None) or []) if getattr(grp, "name", None)
+    saved_groups: list[str] = []
+    try:
+        group_names = (
+            await session.scalars(
+                Group.select(user_or_token, columns=[Group.name])
+                .join(Source, Source.group_id == Group.id)
+                .where(Source.obj_id == obj_id, Source.active.is_(True))
+            )
+        ).all()
+        saved_groups = [str(name) for name in group_names if name]
+    except Exception:
+        saved_groups = []
+
+    serialized_thumbnails = [
+        {
+            "type": getattr(thumb, "type", None),
+            "file_uri": getattr(thumb, "file_uri", None),
+            "public_url": getattr(thumb, "public_url", None),
+        }
+        for thumb in thumbnails
+    ]
+
+    serialized_photometry = [
+        {
+            "mjd": getattr(point, "mjd", None),
+            "filter": getattr(point, "filter", None),
+            "mag": getattr(point, "mag", None),
+            "limiting_mag": getattr(point, "limiting_mag", None),
+            "flux": getattr(point, "flux", None),
+            "fluxerr": getattr(point, "fluxerr", None),
+            "zp": getattr(point, "zp", None),
+            "origin": getattr(point, "origin", None),
+            "instrument_name": (
+                point.instrument.name
+                if getattr(point, "instrument", None) is not None
+                else getattr(point, "instrument_name", None)
+            ),
+            "groups": [
+                grp.name
+                for grp in (getattr(point, "groups", None) or [])
+                if getattr(grp, "name", None)
+            ],
+        }
+        for point in photometry
+    ]
+
+    serialized_annotations = [
+        {
+            "origin": getattr(ann, "origin", None),
+            "data": getattr(ann, "data", None),
+            "groups": [
+                grp.name
+                for grp in (getattr(ann, "groups", None) or [])
+                if getattr(grp, "name", None)
+            ],
+        }
+        for ann in annotations
     ]
 
     return {
         "obj_id": obj.id,
-        "ra": obj.ra,
-        "dec": obj.dec,
-        "drb": obj.score,
-        "thumbnails": list(thumbnails),
-        "photometry": list(photometry),
-        "annotations": list(annotations),
+        "ra": getattr(obj, "ra", None),
+        "dec": getattr(obj, "dec", None),
+        "drb": getattr(obj, "score", None),
+        "thumbnails": serialized_thumbnails,
+        "photometry": serialized_photometry,
+        "annotations": serialized_annotations,
         "passed_filters": passed_filters,
         "saved_groups": saved_groups,
     }
