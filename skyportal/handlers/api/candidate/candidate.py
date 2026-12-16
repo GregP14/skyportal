@@ -745,14 +745,19 @@ class CandidateHandler(BaseHandler):
                     session.user_or_token, session
                 )
                 matches = await session.scalars(
-                    sa.select(Candidate.obj_id)
-                    .join(Filter, Filter.id == Candidate.filter_id)
+                    sa.select(Obj.id)
                     .where(
-                        Candidate.obj_id.ilike(f"{obj_id_partial}%"),
-                        Filter.group_id.in_(group_ids),
+                        Obj.id.icontains(obj_id_partial.strip(), autoescape=True),
+                        sa.exists().where(
+                            Candidate.obj_id == Obj.id,
+                            Candidate.filter_id.in_(
+                                sa.select(Filter.id).where(
+                                    Filter.group_id.in_(group_ids)
+                                )
+                            ),
+                        ),
                     )
-                    .distinct()
-                    .order_by(Candidate.obj_id)
+                    .order_by(Obj.id)
                     .limit(int(n_per_page))
                 )
                 return self.success(
@@ -881,12 +886,15 @@ class CandidateHandler(BaseHandler):
         async with self.AsyncSession() as session:
             # first, we get the list of group IDs and filter IDs
             # that the user has access to
-            group_ids, filter_ids = await accessible_group_and_filter_ids(
-                session,
-                session.user_or_token,
-                group_ids,
-                filter_ids,
-            )
+            try:
+                group_ids, filter_ids = await accessible_group_and_filter_ids(
+                    session,
+                    session.user_or_token,
+                    group_ids,
+                    filter_ids,
+                )
+            except ValueError as e:
+                return self.error(str(e))
 
             # since we verified filter and group IDs already, we can safely
             # query the candidates table without applying data access rules

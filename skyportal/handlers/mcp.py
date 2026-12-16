@@ -22,6 +22,7 @@ import statistics
 import time
 from urllib.parse import quote, urlencode, urlsplit
 
+import arrow
 import jsonschema
 import requests
 import sqlalchemy as sa
@@ -29,6 +30,7 @@ from skyportal_py_models.brokers import (
     MAX_ALERT_POSITIONS_RADIUS_ARCSEC,
     MAX_ALERT_SEARCH_RADIUS_ARCSEC,
 )
+from skyportal_py_models.observations import MAX_AIRMASS_SAMPLES
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 from tornado.ioloop import IOLoop
 
@@ -2420,7 +2422,8 @@ async def get_broker_alerts_at_positions(handler, args):
     "An object's alert photometry from a broker, as a light curve rather than "
     "as alert packets. This is the cheap way to ask how an object behaved; "
     "get_broker_alerts is for the per-alert vetting fields. Omit broker_id to "
-    "use the instance's default broker for the survey.",
+    "use the instance's default broker for the survey. An object with no record "
+    "in SkyPortal comes back as its alerts from the broker.",
     {
         "object_id": _prop("string", "Survey object id, e.g. ZTF20abwysqy."),
         "broker_id": _prop("integer", "Broker ID. Defaults to the configured one."),
@@ -2440,7 +2443,30 @@ async def get_broker_alert_photometry(handler, args):
         if broker_id is not None
         else f"/api/brokers/photometry/{object_id}"
     )
-    return await handler.api("GET", path, query=args or None)
+    try:
+        return await handler.api("GET", path, query=args or None)
+    except APIError as exc:
+        if exc.status != 403:
+            raise
+    if broker_id is None:
+        brokers = await handler.api("GET", "/api/brokers")
+        broker_id = next(
+            (b["id"] for b in brokers if b["active"] and b["default_photometry"]), None
+        )
+        if broker_id is None:
+            raise ToolError(
+                f"SkyPortal has no record of {object_id} and no default broker for "
+                "photometry. Give a broker_id."
+            )
+    query = {"objectId": object_id}
+    if args.get("survey"):
+        query["survey"] = args["survey"]
+    alerts = await handler.api("GET", f"/api/brokers/{broker_id}/alerts", query=query)
+    return {
+        "note": f"SkyPortal has no record of {object_id} that this user can read. "
+        "These are its alerts from the broker, in AB magnitudes.",
+        "alerts": summarize_alerts(alerts),
+    }
 
 
 @tool(
@@ -2592,6 +2618,56 @@ async def search_filters(handler, args):
 
 
 @tool(
+    "get_filter_candidates",
+    "The candidates a filter created in SkyPortal, oldest first, one row per alert "
+    "that passed: the object, when it passed (passed_at, UTC) and the alert's "
+    "candid. An object comes back once per alert, so totalMatches counts alerts, "
+    "not objects. The candidates page and GET /api/candidates read the same "
+    "records. Use it to check whether a running filter passes anything; "
+    "run_broker_filter only previews a pipeline and creates no candidates. Set "
+    "startDate to read recent ones. Old candidates that nobody saved may have "
+    "been deleted.",
+    {
+        "filter_id": _prop("integer", "Filter ID, from search_filters."),
+        "startDate": _prop(
+            "string", "Only candidates that passed after this UTC date."
+        ),
+        "endDate": _prop("string", "Only candidates that passed before this UTC date."),
+        "savedStatus": _prop(
+            "string",
+            "Whether the object is saved to a group you can access (default all).",
+            enum=["all", "savedToAnyAccessible", "notSavedToAnyAccessible"],
+        ),
+        "pageNumber": _prop(
+            "integer", "Page of results (default 1). Only page 1 has totalMatches."
+        ),
+        "numPerPage": _prop("integer", "Results per page (default 25, max 500)."),
+    },
+    required=("filter_id",),
+)
+async def get_filter_candidates(handler, args):
+    args = dict(args)
+    filter_id = args.pop("filter_id")
+    # candidates_filter answers an unreadable filter with an empty list, not an error.
+    record = await handler.api("GET", f"/api/filters/{filter_id}")
+    data = await handler.api(
+        "GET", "/api/candidates_filter", query={**args, "filterIDs": str(filter_id)}
+    )
+    return {
+        "filter": {"id": filter_id, "name": record["name"]},
+        "totalMatches": data.get("totalMatches"),
+        "candidates": [
+            {
+                "obj_id": c["obj_id"],
+                "passed_at": c["passed_at"],
+                "candid": c["passing_alert_id"] and str(c["passing_alert_id"]),
+            }
+            for c in data["candidates"]
+        ],
+    }
+
+
+@tool(
     "attach_filter_to_broker",
     "Bind a filter that runs on no broker to one, so versions can be posted to "
     "it. A filter already attached to a different broker is refused.",
@@ -2628,19 +2704,34 @@ async def get_broker_filter(handler, args):
         path += f"/{filter_id}"
     record = await handler.api("GET", path, query=args)
     if filter_id is not None and isinstance(record, dict):
-        # Ingestion reads the autosave column; altdata.autoSave is never read.
-        if isinstance(record.get("altdata"), dict):
-            record["altdata"].pop("autoSave", None)
         # Every pipeline at once outgrows the result budget, which then drops them all.
         active = record.get("active_fid")
+        fids = []
         for version in record.get("fv") or []:
-            if isinstance(version, dict) and version.get("fid") != active:
-                version.pop("pipeline", None)
+            if isinstance(version, dict):
+                fids.append(version.get("fid"))
+                if version.get("fid") != active:
+                    version.pop("pipeline", None)
         record["filters"] = [
             version
             for version in record.get("filters") or []
             if isinstance(version, dict) and version.get("fid") == active
         ]
+        altdata = record.get("altdata")
+        if isinstance(altdata, dict):
+            # Ingestion reads the autosave column; altdata.autoSave is never read.
+            altdata.pop("autoSave", None)
+            altdata.pop("filters", None)
+            boom = altdata.get("boom")
+            if (
+                isinstance(boom, dict)
+                and isinstance(boom.get("versions"), dict)
+                and active in fids
+            ):
+                kept = set(fids[fids.index(active) :])
+                boom["versions"] = {
+                    fid: note for fid, note in boom["versions"].items() if fid in kept
+                }
         broker = await handler.api("GET", f"/api/brokers/{broker_id}")
         record["broker"] = {
             "name": broker.get("name"),
@@ -2896,6 +2987,142 @@ async def convert_time(handler, args):
         "day_of_week": when.strftime("%A"),
         "utc": when.strftime("%Y-%m-%d %H:%M:%S UTC (%A)"),
     }
+
+
+@tool(
+    "get_executed_observations",
+    "Read imported executed observations, including measured airmass or "
+    "estimated_airmass calculated by SkyPortal from the field center and exposure time. "
+    "Filter by UTC window and instrument name. An empty result means no imported "
+    "rows matched the query. It does not rule out exposures reported by a broker. "
+    "Rows arrive some time after the night, so when the window ends after the "
+    "instrument's latest imported row, imported_until gives that row's time and "
+    "anything later has to come from the broker alerts.",
+    {
+        "startDate": _prop("string", "Start of the observation window in ISO UTC."),
+        "endDate": _prop("string", "End of the observation window in ISO UTC."),
+        "instrumentName": _prop("string", "Exact instrument name, such as ZTF."),
+        "pageNumber": _prop("integer", "1-indexed results page.", minimum=1),
+        "numPerPage": _prop(
+            "integer", "Rows per page (default 30).", minimum=1, maximum=50
+        ),
+    },
+    required=("startDate", "endDate"),
+)
+async def get_executed_observations(handler, args):
+    data = await handler.api(
+        "GET",
+        "/api/observation",
+        query={
+            "numPerPage": 30,
+            **args,
+            "observationStatus": "executed",
+            "includeAirmassEstimates": True,
+            "sortBy": "obstime",
+        },
+    )
+    result = {
+        "totalMatches": data["totalMatches"],
+        "observations": [
+            {
+                **{
+                    key: row[key]
+                    for key in (
+                        "observation_id",
+                        "instrument_id",
+                        "obstime",
+                        "filt",
+                        "limmag",
+                        "airmass",
+                        "estimated_airmass",
+                    )
+                    if key in row
+                },
+                "field_id": (row.get("field") or {}).get("field_id"),
+            }
+            for row in data["observations"]
+        ],
+    }
+    instrument = args.get("instrumentName")
+    if not instrument:
+        return result
+    since = arrow.get(args["startDate"]).shift(days=-30)
+    latest = await handler.api(
+        "GET",
+        "/api/observation",
+        query={
+            "startDate": since.isoformat(),
+            "endDate": arrow.utcnow().isoformat(),
+            "instrumentName": instrument,
+            "numPerPage": 1,
+            "sortBy": "obstime",
+            "sortOrder": "desc",
+        },
+    )
+    if not latest["observations"]:
+        result["note"] = (
+            f"No {instrument} executed observation has been imported since "
+            f"{since.format('YYYY-MM-DD')}: take the exposures from the broker alerts."
+        )
+    elif arrow.get(latest["observations"][0]["obstime"]) < arrow.get(args["endDate"]):
+        result["imported_until"] = latest["observations"][0]["obstime"]
+        result["note"] = (
+            f"{instrument} executed observations are imported up to "
+            "imported_until; later exposures are not imported yet, so take them "
+            "from the broker alerts."
+        )
+    return result
+
+
+@tool(
+    "estimate_observation_airmass",
+    "Estimate airmass at a fixed ground-based telescope from ICRS coordinates "
+    "and observation times. Use one sample per exposure (or several positions "
+    "per wide field), taken from executed observations or broker alerts. "
+    "Planned inputs only estimate conditions at the scheduled time. Results "
+    "follow the input order. Airmass is null at or below the horizon. "
+    "Give either the telescope ID or the instrument ID from the observation "
+    "or its plan or allocation.",
+    {
+        "telescope_id": _prop("integer", "Telescope ID.", minimum=1),
+        "instrument_id": _prop("integer", "Instrument ID.", minimum=1),
+        "samples": _prop(
+            "array",
+            "Positions and times at which to estimate airmass.",
+            minItems=1,
+            maxItems=MAX_AIRMASS_SAMPLES,
+            items={
+                "type": "object",
+                "properties": {
+                    "ra": _prop(
+                        "number",
+                        "ICRS right ascension in degrees.",
+                        minimum=0,
+                        maximum=360,
+                    ),
+                    "dec": _prop(
+                        "number",
+                        "ICRS declination in degrees.",
+                        minimum=-90,
+                        maximum=90,
+                    ),
+                    "utc": _prop(
+                        "string", "ISO UTC timestamp, e.g. 2026-01-01T04:00:00Z."
+                    ),
+                    "jd": _prop(
+                        "number", "Julian Date in UTC, e.g. from a broker alert."
+                    ),
+                },
+                "required": ["ra", "dec"],
+                "oneOf": [{"required": ["utc"]}, {"required": ["jd"]}],
+                "additionalProperties": False,
+            },
+        ),
+    },
+    required=("samples",),
+)
+async def estimate_observation_airmass(handler, args):
+    return await handler.api("POST", "/api/observation/airmass", body=args)
 
 
 SORTED_PREVIEW_FIELDS = (

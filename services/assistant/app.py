@@ -65,7 +65,6 @@ from skyportal.utils.assistant_schedule import saved_source, visible_events
 from skyportal.utils.assistant_triage import (
     CROSSMATCH_RADIUS_ARCSEC,
     FACTS_PROMPT,
-    HOST_CATALOGS,
     SKYBOT_USERNAME,
     flare_notifies,
     flare_result,
@@ -451,10 +450,8 @@ def answer(
             calls_made += 1
             arguments, ok = {}, True
             try:
-                arguments = decode_json_arguments(
-                    json.loads(call["function"]["arguments"] or "{}"),
-                    parameters.get(name),
-                )
+                arguments = json.loads(call["function"]["arguments"] or "{}")
+                arguments = decode_json_arguments(arguments, parameters.get(name))
                 result = call_tool(
                     token, name, arguments, offered, context_id, min(120, left)
                 )
@@ -575,7 +572,7 @@ def answer_from_facts(
                 radius=CROSSMATCH_RADIUS_ARCSEC,
                 radius_units="arcsec",
             )
-            if isinstance(found, dict) and any(k in found for k in HOST_CATALOGS):
+            if found and isinstance(found, dict):
                 catalogs = found
                 break
     visible = {"visible_to_groups": group_ids} if group_ids else {}
@@ -946,7 +943,7 @@ def answer_message(message_id):
             notify = message.notify
             preferred_model = message.model
             task = message.run_status is not None
-            if already_answered(session, message):
+            if task and already_answered(session, message):
                 log(f"message {message_id} already has an answer; not answering twice")
                 return
             conversation = conversation_of(

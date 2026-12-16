@@ -11,6 +11,7 @@ from .assignment import *
 from .assistant import *
 from .broker import *
 from .broker_credential import *
+from .campaign import *
 from .candidate import *
 from .classification import *
 from .comment import *
@@ -45,6 +46,7 @@ from .peer_instance import *
 from .phot_stat import *
 from .photometric_series import *
 from .photometry import *
+from .photometry_sync_copy import *
 from .photometry_validation import *
 from .priority_score import *
 from .public_pages.public_release import *
@@ -52,15 +54,18 @@ from .public_pages.public_source_page import *
 from .publication_credential import *
 from .recurring_api import *
 from .reminder import *
+from .roman_slitless import *
 from .scan_report.scan_report import *
 from .scan_report.scan_report_item import *
 from .schema import setup_schema
 from .sharing_service import *
 from .shift import *
+from .site_announcement import *
 from .source import *
 from .source_interest import *
 from .source_label import *
 from .source_notification import *
+from .source_trigger import *
 from .source_view import *
 from .spatial_catalog import *
 from .spectrum import *
@@ -68,6 +73,7 @@ from .stream import *
 from .summary_embedding import *
 from .super_obj import *
 from .survey_efficiency import *
+from .sync_copy import *
 from .tag import *
 from .taxonomy import *
 from .team import *
@@ -76,6 +82,7 @@ from .terms_of_service import *
 from .thumbnail import *
 from .tns_retrieval_request import *
 from .topic import *
+from .track_known_object_check import *
 from .user_application import *
 from .user_notification import *
 from .user_token import *

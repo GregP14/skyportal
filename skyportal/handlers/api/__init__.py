@@ -52,6 +52,11 @@ from .broker import (
     PhotometryAlertHandler,
 )
 from .broker_apis import BrokerAPIsHandler
+from .campaign import (
+    CampaignDecisionHandler,
+    CampaignHandler,
+    CampaignPlanHandler,
+)
 from .candidate.candidate import BulkDeleteCandidatesHandler, CandidateHandler
 from .candidate.candidate_filter import CandidateFilterHandler
 from .candidate.scan import CandidateScanHandler
@@ -215,6 +220,7 @@ from .mpc import ObjMPCHandler
 from .news_feed import NewsFeedHandler
 from .obj import ObjAcknowledgmentHandler, ObjHandler, ObjPositionHandler
 from .observation import (
+    ObservationAirmassHandler,
     ObservationASCIIFileHandler,
     ObservationExternalAPIHandler,
     ObservationHandler,
@@ -315,6 +321,7 @@ from .source_publication_report import (
     SourcePublicationCheckHandler,
     SourcePublicationReportHandler,
 )
+from .source_trigger import SourceAllocationTriggerHandler
 from .spatial_catalog import (
     SpatialCatalogASCIIFileHandler,
     SpatialCatalogContainmentHandler,

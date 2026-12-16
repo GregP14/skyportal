@@ -7734,7 +7734,8 @@ export interface paths {
          * Check a track against the known small bodies
          * @description Start a JPL check of whether a track is an already-known small body
          *     and return at once, since JPL takes minutes to answer. The verdict is
-         *     pushed to the requester's browser as skyportal/TRACK_KNOWN_OBJECT.
+         *     pushed to the requester's browser as skyportal/TRACK_KNOWN_OBJECT,
+         *     and kept for the track lookup when the check ran.
          */
         post: {
             parameters: {
@@ -7790,6 +7791,7 @@ export interface paths {
          *
          *     Detections the requester's streams do not cover are omitted and
          *     counted, so a partially visible track cannot pass for a short one.
+         *     The last JPL verdict on these same detections comes as known_object.
          */
         get: {
             parameters: {
@@ -8272,6 +8274,148 @@ export interface paths {
                 };
             };
         };
+        trace?: never;
+    };
+    "/api/campaign_plans/{group_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List versions of a group's coordinated observing plan */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    group_id: number;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Plan versions, most recent first */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        /**
+         * Publish a new version of a group's coordinated observing plan
+         * @description <b>Permission(s) required:</b> <em>Manage observation plans (or System admin)</em><br><br>
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    group_id: number;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CampaignPlanInput"];
+                };
+            };
+            responses: {
+                /** @description Saved plan version */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/campaigns/event/{event_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List coordinated campaigns for an event */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    event_id: number;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Visible campaigns and their facility steps */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/campaigns/{campaign_id}/decision": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Approve or stop a coordinated campaign, or confirm a facility execution
+         * @description <b>Permission(s) required:</b> <em>Manage observation plans (or System admin)</em><br><br>
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    campaign_id: number;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CampaignDecision"];
+                };
+            };
+            responses: {
+                /** @description Campaign decision recorded */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/gcn_association_rules/{rule_id}": {
@@ -13704,7 +13848,7 @@ export interface paths {
         };
         /**
          * Get all observations
-         * @description Retrieve all observations
+         * @description Retrieve observations. With includeAirmassEstimates enabled, executed rows without measured airmass can include estimated_airmass from the field center, exposure time, and fixed ground site. Airmass sorting uses the stored values.
          */
         get: {
             parameters: {
@@ -13733,6 +13877,8 @@ export interface paths {
                     statsLogging?: boolean;
                     /** @description Boolean indicating whether to include associated GeoJSON. Defaults to false. */
                     includeGeoJSON?: boolean;
+                    /** @description Estimate missing airmass on executed observations from field centers. */
+                    includeAirmassEstimates?: boolean;
                     /** @description Whether to include queued or executed observations. Defaults to executed. */
                     observationStatus?: "executed" | "queued";
                     /** @description Page number for paginated query results. Defaults to 1. */
@@ -13858,6 +14004,57 @@ export interface paths {
                 };
             };
         };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/observation/airmass": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Estimate geometric airmass at observation times
+         * @description Calculate airmass for supplied pointings without creating or updating observation records. Airmass is null at or below the horizon.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ObservationAirmassPostBody"];
+                };
+            };
+            responses: {
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Success"] & {
+                            data?: components["schemas"]["ObservationAirmassResponse"];
+                        };
+                    };
+                };
+                /** @description Invalid samples or a telescope without a fixed ground site. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+            };
+        };
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -18728,7 +18925,7 @@ export interface paths {
         };
         /**
          * Objects you have scheduled that another group has too
-         * @description For every object with a follow-up request you can read, report whether a group you are not in has one as well: which instrument and which group, so the two can be reconciled before the night rather than after it. Nothing about either request's payload is returned. Answers the question a shared instance cannot otherwise answer -- is someone else about to spend their time on this?
+         * @description For every object with a follow-up request you can read, report whether a group you are not in has one as well: which instrument and which group, so the two can be reconciled before the night rather than after it, plus the ids of your requests it overlaps. Nothing about either request's payload is returned. Answers the question a shared instance cannot otherwise answer -- is someone else about to spend their time on this?
          */
         get: {
             parameters: {
@@ -20502,6 +20699,99 @@ export interface paths {
                 };
             };
         };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sources/{obj_id}/triggers/{allocation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get an object's trigger decision for an allocation */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    obj_id: string;
+                    allocation_id: number;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: never;
+        };
+        /**
+         * Record an allocation trigger decision for a source
+         * @description <b>Permission(s) required:</b> <em>Manage allocations (or System admin)</em><br><br>
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    obj_id: string;
+                    allocation_id: number;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["SourceAllocationTriggerPutBody"];
+                };
+            };
+            responses: never;
+        };
+        post?: never;
+        /**
+         * Clear an allocation trigger decision for a source
+         * @description <b>Permission(s) required:</b> <em>Manage allocations (or System admin)</em><br><br>
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    obj_id: string;
+                    allocation_id: number;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: never;
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sources/{obj_id}/triggers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List an object's allocation trigger decisions */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    obj_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: never;
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -25732,7 +26022,11 @@ export interface paths {
         put?: never;
         /**
          * Upload thumbnails
-         * @description <b>Permission(s) required:</b> <em>Upload data (or System admin)</em><br><br>Upload thumbnails
+         * @description <b>Permission(s) required:</b> <em>Upload data (or System admin)</em><br><br>Upload a PNG thumbnail of an object. An object keeps one thumbnail per
+         *     (ttype, survey, label): posting the same combination again replaces
+         *     the image. Use ttype 'cutout' with a label (e.g. 'Roman F213') for
+         *     images from instruments that are not alert surveys; an object can
+         *     carry any number of them, and each tile is titled with its label.
          */
         post: {
             parameters: {
@@ -29410,6 +29704,178 @@ export interface components {
             message?: string;
             data?: components["schemas"]["BrokerNoID"][];
         };
+        Campaign: {
+            readonly plan?: components["schemas"]["CampaignPlan"];
+            readonly group?: components["schemas"]["Group"];
+            readonly event?: components["schemas"]["GcnEvent"];
+            readonly steps?: components["schemas"]["CampaignStep"][];
+            plan_id: number;
+            group_id: number;
+            event_id: number;
+            localization_id?: number | null;
+            trigger_type: string;
+            activation: {
+                [key: string]: unknown;
+            };
+            state?: string;
+            approved_by_id?: number | null;
+            /** Format: date-time */
+            approved_at?: string | null;
+            stopped_by_id?: number | null;
+            /** Format: date-time */
+            stopped_at?: string | null;
+            stop_reason?: string | null;
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SingleCampaign: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["Campaign"];
+        };
+        ArrayOfCampaigns: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["Campaign"][];
+        };
+        CampaignNoID: {
+            readonly plan?: components["schemas"]["CampaignPlan"];
+            readonly group?: components["schemas"]["Group"];
+            readonly event?: components["schemas"]["GcnEvent"];
+            readonly steps?: components["schemas"]["CampaignStep"][];
+            plan_id: number;
+            group_id: number;
+            event_id: number;
+            localization_id?: number | null;
+            trigger_type: string;
+            activation: {
+                [key: string]: unknown;
+            };
+            state?: string;
+            approved_by_id?: number | null;
+            /** Format: date-time */
+            approved_at?: string | null;
+            stopped_by_id?: number | null;
+            /** Format: date-time */
+            stopped_at?: string | null;
+            stop_reason?: string | null;
+        };
+        SingleCampaignNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignNoID"];
+        };
+        ArrayOfCampaignNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignNoID"][];
+        };
+        CampaignPlan: {
+            readonly group?: components["schemas"]["Group"];
+            group_id: number;
+            trigger_type: string;
+            version: number;
+            enabled: boolean;
+            definition: {
+                [key: string]: unknown;
+            };
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SingleCampaignPlan: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignPlan"];
+        };
+        ArrayOfCampaignPlans: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignPlan"][];
+        };
+        CampaignPlanNoID: {
+            readonly group?: components["schemas"]["Group"];
+            group_id: number;
+            trigger_type: string;
+            version: number;
+            enabled: boolean;
+            definition: {
+                [key: string]: unknown;
+            };
+        };
+        SingleCampaignPlanNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignPlanNoID"];
+        };
+        ArrayOfCampaignPlanNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignPlanNoID"][];
+        };
+        CampaignStep: {
+            readonly campaign?: components["schemas"]["Campaign"];
+            readonly request?: components["schemas"]["ObservationPlanRequest"];
+            campaign_id: number;
+            key: string;
+            state?: string;
+            message?: string | null;
+            request_id?: number | null;
+            evidence?: {
+                [key: string]: unknown;
+            } | null;
+            context?: {
+                [key: string]: unknown;
+            } | null;
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SingleCampaignStep: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignStep"];
+        };
+        ArrayOfCampaignSteps: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignStep"][];
+        };
+        CampaignStepNoID: {
+            readonly campaign?: components["schemas"]["Campaign"];
+            readonly request?: components["schemas"]["ObservationPlanRequest"];
+            campaign_id: number;
+            key: string;
+            state?: string;
+            message?: string | null;
+            request_id?: number | null;
+            evidence?: {
+                [key: string]: unknown;
+            } | null;
+            context?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        SingleCampaignStepNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignStepNoID"];
+        };
+        ArrayOfCampaignStepNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["CampaignStepNoID"][];
+        };
         Candidate: {
             /** @description The Obj that passed a filter */
             readonly obj?: components["schemas"]["Obj"];
@@ -29835,6 +30301,8 @@ export interface components {
             obj_id: string;
             /** @description Unique object identifier. */
             id?: number;
+            /** @description Origin marker '<sender_url>|<author>|<kind>|<local_id>'. NULL on locally-authored records. */
+            sync_marker?: string | null;
         };
         SingleClassification: {
             /** @enum {string} */
@@ -29933,6 +30401,8 @@ export interface components {
             author_name: string;
             /** @description ID of the Classification's Obj. */
             obj_id: string;
+            /** @description Origin marker '<sender_url>|<author>|<kind>|<local_id>'. NULL on locally-authored records. */
+            sync_marker?: string | null;
         };
         SingleClassificationNoID: {
             /** @enum {string} */
@@ -30064,6 +30534,8 @@ export interface components {
             attachment_bytes?: string | null;
             /** @description ID of the Comment author's User instance. */
             author_id: number;
+            /** @description Origin marker '<sender_url>|<author>|<kind>|<local_id>'. NULL on locally-authored records. */
+            sync_marker?: string | null;
         };
         SingleComment: {
             /** @enum {string} */
@@ -30109,6 +30581,8 @@ export interface components {
             attachment_bytes?: string | null;
             /** @description ID of the Comment author's User instance. */
             author_id: number;
+            /** @description Origin marker '<sender_url>|<author>|<kind>|<local_id>'. NULL on locally-authored records. */
+            sync_marker?: string | null;
         };
         SingleCommentNoID: {
             /** @enum {string} */
@@ -31640,8 +32114,11 @@ export interface components {
             /** @description Name of target for observation */
             target_name?: string | null;
             processed_fraction: number;
+            processed_quadrants?: number[] | null;
             /** @description Unique object identifier. */
             id?: number;
+            /** @description Geometric estimate for rows without measured airmass. */
+            readonly estimated_airmass?: number;
         };
         SingleExecutedObservation: {
             /** @enum {string} */
@@ -31683,6 +32160,7 @@ export interface components {
             /** @description Name of target for observation */
             target_name?: string | null;
             processed_fraction: number;
+            processed_quadrants?: number[] | null;
         };
         SingleExecutedObservationNoID: {
             /** @enum {string} */
@@ -32016,6 +32494,8 @@ export interface components {
             autosave?: boolean;
             /** @description Unique object identifier. */
             id?: number;
+            /** @description Origin marker '<sender_url>|<author>|<kind>|<local_id>'. NULL on locally-authored records. */
+            sync_marker?: string | null;
         };
         SingleFilter: {
             /** @enum {string} */
@@ -32087,6 +32567,8 @@ export interface components {
             created_by_id?: number | null;
             /** @description If set, objects passing this filter during broker ingestion are auto-saved as Sources to the Filter's Group (in addition to being registered as Candidates). */
             autosave?: boolean;
+            /** @description Origin marker '<sender_url>|<author>|<kind>|<local_id>'. NULL on locally-authored records. */
+            sync_marker?: string | null;
         };
         SingleFilterNoID: {
             /** @enum {string} */
@@ -34523,6 +35005,8 @@ export interface components {
              * @description ISO UTC time when the Obj was unsaved from Group.
              */
             unsaved_at?: string | null;
+            /** @description Origin marker '<sender_url>|<author>|source|<local_id>'. NULL on local saves. */
+            sync_marker?: string | null;
         };
         SingleGroupObj: {
             /** @enum {string} */
@@ -34601,6 +35085,8 @@ export interface components {
              * @description ISO UTC time when the Obj was unsaved from Group.
              */
             unsaved_at?: string | null;
+            /** @description Origin marker '<sender_url>|<author>|source|<local_id>'. NULL on local saves. */
+            sync_marker?: string | null;
         };
         SingleGroupObjNoID: {
             /** @enum {string} */
@@ -40616,6 +41102,8 @@ export interface components {
             fluxerr: number | number[];
             /** @description Magnitude zeropoint, given by `zp` in the equation `m = -2.5 log10(flux) + zp`. `m` is the magnitude of the object in the magnitude system `magsys`. Can be given as a scalar or a 1D list. Null values not allowed. */
             zp: number | number[];
+            /** @description Optional limiting magnitude reported by the survey in the magnitude system `magsys`. Can be a scalar or a 1D list. */
+            limiting_mag?: number | number[];
             /** @description Flux of the reference image in counts. Can be given as a scalar or a 1D list. If a scalar, will be broadcast to all values given as lists. Null values allowed if no reference is given. */
             ref_flux?: number | number[];
             /** @description Gaussian error on the reference flux in counts. Can be given as a scalar or a 1D list. If a scalar, will be broadcast to all values given as lists. Null values allowed. */
@@ -41522,6 +42010,48 @@ export interface components {
             status: "success";
             message?: string;
             data?: components["schemas"]["PhotometryRangeQuery"][];
+        };
+        PhotometrySyncCopy: {
+            /** @description The Photometry row this copy marker applies to. */
+            readonly photometry?: components["schemas"]["Photometry"];
+            /** @description ID of the Photometry row this copy marker applies to. */
+            photometry_id: number;
+            /** @description Origin marker '<sender_url>|<author>|photometry|<local_id>'. */
+            sync_marker: string;
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SinglePhotometrySyncCopy: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["PhotometrySyncCopy"];
+        };
+        ArrayOfPhotometrySyncCopys: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["PhotometrySyncCopy"][];
+        };
+        PhotometrySyncCopyNoID: {
+            /** @description The Photometry row this copy marker applies to. */
+            readonly photometry?: components["schemas"]["Photometry"];
+            /** @description ID of the Photometry row this copy marker applies to. */
+            photometry_id: number;
+            /** @description Origin marker '<sender_url>|<author>|photometry|<local_id>'. */
+            sync_marker: string;
+        };
+        SinglePhotometrySyncCopyNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["PhotometrySyncCopyNoID"];
+        };
+        ArrayOfPhotometrySyncCopyNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["PhotometrySyncCopyNoID"][];
         };
         PhotometryValidation: {
             /** @description The Photometry referred to by this validation. */
@@ -42567,6 +43097,64 @@ export interface components {
             message?: string;
             data?: components["schemas"]["RoleNoID"][];
         };
+        RomanSlitlessExposure: {
+            /** @description MAST obs_id of the L2 exposure. */
+            obs_id: string;
+            obj_id: string;
+            /** @description PRISM or GRISM. */
+            element: string;
+            /** @description Mid-exposure MJD. */
+            mjd: number;
+            /** @enum {string} */
+            status?: "pending" | "queued" | "posted" | "refused" | "failed" | "no_spectrum";
+            /** @description Why it was refused or failed. */
+            message?: string | null;
+            attempts?: number;
+            analysis_id?: number | null;
+            spectrum_id?: number | null;
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SingleRomanSlitlessExposure: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["RomanSlitlessExposure"];
+        };
+        ArrayOfRomanSlitlessExposures: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["RomanSlitlessExposure"][];
+        };
+        RomanSlitlessExposureNoID: {
+            /** @description MAST obs_id of the L2 exposure. */
+            obs_id: string;
+            obj_id: string;
+            /** @description PRISM or GRISM. */
+            element: string;
+            /** @description Mid-exposure MJD. */
+            mjd: number;
+            /** @enum {string} */
+            status?: "pending" | "queued" | "posted" | "refused" | "failed" | "no_spectrum";
+            /** @description Why it was refused or failed. */
+            message?: string | null;
+            attempts?: number;
+            analysis_id?: number | null;
+            spectrum_id?: number | null;
+        };
+        SingleRomanSlitlessExposureNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["RomanSlitlessExposureNoID"];
+        };
+        ArrayOfRomanSlitlessExposureNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["RomanSlitlessExposureNoID"][];
+        };
         ScanReport: {
             /** @description The User that created this report */
             readonly author?: components["schemas"]["User"];
@@ -43234,6 +43822,134 @@ export interface components {
             status: "success";
             message?: string;
             data?: components["schemas"]["ShiftUserNoID"][];
+        };
+        SiteAnnouncement: {
+            /** Format: uuid */
+            request_id: string;
+            author_id?: number | null;
+            title: string;
+            message: string;
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SingleSiteAnnouncement: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SiteAnnouncement"];
+        };
+        ArrayOfSiteAnnouncements: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SiteAnnouncement"][];
+        };
+        SiteAnnouncementEmail: {
+            announcement_id: number;
+            recipient: string;
+            attempts?: number;
+            /** Format: date-time */
+            next_attempt_at?: string;
+            /** Format: date-time */
+            sent_at?: string | null;
+            /** Format: date-time */
+            failed_at?: string | null;
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SingleSiteAnnouncementEmail: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SiteAnnouncementEmail"];
+        };
+        ArrayOfSiteAnnouncementEmails: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SiteAnnouncementEmail"][];
+        };
+        SiteAnnouncementEmailNoID: {
+            announcement_id: number;
+            recipient: string;
+            attempts?: number;
+            /** Format: date-time */
+            next_attempt_at?: string;
+            /** Format: date-time */
+            sent_at?: string | null;
+            /** Format: date-time */
+            failed_at?: string | null;
+        };
+        SingleSiteAnnouncementEmailNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SiteAnnouncementEmailNoID"];
+        };
+        ArrayOfSiteAnnouncementEmailNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SiteAnnouncementEmailNoID"][];
+        };
+        SiteAnnouncementNoID: {
+            /** Format: uuid */
+            request_id: string;
+            author_id?: number | null;
+            title: string;
+            message: string;
+        };
+        SingleSiteAnnouncementNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SiteAnnouncementNoID"];
+        };
+        ArrayOfSiteAnnouncementNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SiteAnnouncementNoID"][];
+        };
+        SourceAllocationTrigger: {
+            readonly obj?: components["schemas"]["Obj"];
+            readonly allocation?: components["schemas"]["Allocation"];
+            obj_id: string;
+            allocation_id: number;
+            triggered: boolean;
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SingleSourceAllocationTrigger: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SourceAllocationTrigger"];
+        };
+        ArrayOfSourceAllocationTriggers: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SourceAllocationTrigger"][];
+        };
+        SourceAllocationTriggerNoID: {
+            readonly obj?: components["schemas"]["Obj"];
+            readonly allocation?: components["schemas"]["Allocation"];
+            obj_id: string;
+            allocation_id: number;
+            triggered: boolean;
+        };
+        SingleSourceAllocationTriggerNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SourceAllocationTriggerNoID"];
+        };
+        ArrayOfSourceAllocationTriggerNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["SourceAllocationTriggerNoID"][];
         };
         SourceInterest: {
             /** @description The Obj the record relates to. */
@@ -44917,7 +45633,7 @@ export interface components {
             nickname?: string | null;
             /** @description Longer description of the team. */
             description?: string | null;
-            /** @description Hex color used to theme the app banner when this team is active. */
+            /** @description Hex color of the team switcher button when this team is active. */
             primary_color?: string | null;
             /** @description Hex accent color for this team's theme. */
             secondary_color?: string | null;
@@ -44925,6 +45641,8 @@ export interface components {
             logo_url?: string | null;
             /** @description URL of a background image for this team. */
             background_url?: string | null;
+            /** @description Optional views shown while this team is active. */
+            features?: string[];
             /** @description Unique object identifier. */
             id?: number;
         };
@@ -44948,7 +45666,7 @@ export interface components {
             nickname?: string | null;
             /** @description Longer description of the team. */
             description?: string | null;
-            /** @description Hex color used to theme the app banner when this team is active. */
+            /** @description Hex color of the team switcher button when this team is active. */
             primary_color?: string | null;
             /** @description Hex accent color for this team's theme. */
             secondary_color?: string | null;
@@ -44956,6 +45674,8 @@ export interface components {
             logo_url?: string | null;
             /** @description URL of a background image for this team. */
             background_url?: string | null;
+            /** @description Optional views shown while this team is active. */
+            features?: string[];
         };
         SingleTeamNoID: {
             /** @enum {string} */
@@ -45098,7 +45818,7 @@ export interface components {
              * @description Thumbnail type (e.g., ref, new, sub, ls, ps1, ...)
              * @enum {string|null}
              */
-            type?: "new" | "ref" | "sub" | "sdss" | "dr8" | "ls" | "ps1" | "sm" | "hst" | "chandra" | "jwst" | "new_gz" | "ref_gz" | "sub_gz" | null;
+            type?: "new" | "ref" | "sub" | "sdss" | "dr8" | "ls" | "ps1" | "sm" | "hst" | "chandra" | "jwst" | "new_gz" | "ref_gz" | "sub_gz" | "cutout" | null;
             /** @description Path of the Thumbnail on the machine running SkyPortal. */
             file_uri?: string | null;
             /** @description Publically accessible URL of the thumbnail. */
@@ -45107,6 +45827,8 @@ export interface components {
             origin?: string | null;
             /** @description Survey the cutout came from (e.g. ZTF, LSST), for per-survey labeling; NULL for all-sky archival thumbnails (sdss, ps1, ...) and legacy rows. */
             survey?: string | null;
+            /** @description Display title of the thumbnail (e.g. 'Roman F213'), shown in place of its type. Required for 'cutout' thumbnails, which it tells apart. */
+            label?: string | null;
             /** @description ID of the thumbnail's obj. */
             obj_id: string;
             /**
@@ -45114,6 +45836,8 @@ export interface components {
              * @description UTC time of the alert observation the cutout comes from; NULL for archival thumbnails and when unknown.
              */
             observed_at?: string | null;
+            /** @description Side of the image on the sky, in arcseconds; NULL when unknown, where the survey's usual cutout size applies. */
+            field_of_view?: number | null;
             /** @description Whether the thumbnail is (mostly) grayscale. NULL until a remote (public_url-only) thumbnail is classified by the thumbnail_queue service. */
             is_grayscale?: boolean | null;
             /** @description Unique object identifier. */
@@ -45138,7 +45862,7 @@ export interface components {
              * @description Thumbnail type (e.g., ref, new, sub, ls, ps1, ...)
              * @enum {string|null}
              */
-            type?: "new" | "ref" | "sub" | "sdss" | "dr8" | "ls" | "ps1" | "sm" | "hst" | "chandra" | "jwst" | "new_gz" | "ref_gz" | "sub_gz" | null;
+            type?: "new" | "ref" | "sub" | "sdss" | "dr8" | "ls" | "ps1" | "sm" | "hst" | "chandra" | "jwst" | "new_gz" | "ref_gz" | "sub_gz" | "cutout" | null;
             /** @description Path of the Thumbnail on the machine running SkyPortal. */
             file_uri?: string | null;
             /** @description Publically accessible URL of the thumbnail. */
@@ -45147,6 +45871,8 @@ export interface components {
             origin?: string | null;
             /** @description Survey the cutout came from (e.g. ZTF, LSST), for per-survey labeling; NULL for all-sky archival thumbnails (sdss, ps1, ...) and legacy rows. */
             survey?: string | null;
+            /** @description Display title of the thumbnail (e.g. 'Roman F213'), shown in place of its type. Required for 'cutout' thumbnails, which it tells apart. */
+            label?: string | null;
             /** @description ID of the thumbnail's obj. */
             obj_id: string;
             /**
@@ -45154,6 +45880,8 @@ export interface components {
              * @description UTC time of the alert observation the cutout comes from; NULL for archival thumbnails and when unknown.
              */
             observed_at?: string | null;
+            /** @description Side of the image on the sky, in arcseconds; NULL when unknown, where the survey's usual cutout size applies. */
+            field_of_view?: number | null;
             /** @description Whether the thumbnail is (mostly) grayscale. NULL until a remote (public_url-only) thumbnail is classified by the thumbnail_queue service. */
             is_grayscale?: boolean | null;
         };
@@ -45412,6 +46140,56 @@ export interface components {
             status: "success";
             message?: string;
             data?: components["schemas"]["TopicSubscriptionNoID"][];
+        };
+        TrackKnownObjectCheck: {
+            broker_id: number;
+            survey: string;
+            track_id: string;
+            /** @description Detections the verdict was computed from. */
+            candids: {
+                [key: string]: unknown;
+            };
+            verdict: {
+                [key: string]: unknown;
+            };
+            /** @description Unique object identifier. */
+            id?: number;
+        };
+        SingleTrackKnownObjectCheck: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["TrackKnownObjectCheck"];
+        };
+        ArrayOfTrackKnownObjectChecks: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["TrackKnownObjectCheck"][];
+        };
+        TrackKnownObjectCheckNoID: {
+            broker_id: number;
+            survey: string;
+            track_id: string;
+            /** @description Detections the verdict was computed from. */
+            candids: {
+                [key: string]: unknown;
+            };
+            verdict: {
+                [key: string]: unknown;
+            };
+        };
+        SingleTrackKnownObjectCheckNoID: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["TrackKnownObjectCheckNoID"];
+        };
+        ArrayOfTrackKnownObjectCheckNoIDs: {
+            /** @enum {string} */
+            status: "success";
+            message?: string;
+            data?: components["schemas"]["TrackKnownObjectCheckNoID"][];
         };
         User: {
             readonly roles?: components["schemas"]["Role"][];
@@ -47717,6 +48495,12 @@ export interface components {
              * @default null
              */
             ml: (boolean | string) | null;
+            /**
+             * Sync Marker
+             * @description Origin marker '<sender_url>|<author>|classification|<local_id>' when this classification is a copy pushed by a group sync bot. Only sync bots may post with a sync_marker.
+             * @default null
+             */
+            sync_marker: string | null;
         };
         /**
          * ClassificationPostBody
@@ -47778,6 +48562,12 @@ export interface components {
              * @default null
              */
             ml: (boolean | string) | null;
+            /**
+             * Sync Marker
+             * @description Origin marker '<sender_url>|<author>|classification|<local_id>' when this classification is a copy pushed by a group sync bot. Only sync bots may post with a sync_marker.
+             * @default null
+             */
+            sync_marker: string | null;
             /**
              * Classifications
              * @description List of classifications to post in a single request. If provided, the top-level single-classification fields are ignored.
@@ -48255,6 +49045,12 @@ export interface components {
             altdata: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Sync Marker
+             * @description Origin marker '<sender_url>|<author>|filter|<local_id>' when this filter is a copy pushed by a group sync bot. Only sync bots may post with a sync_marker.
+             * @default null
+             */
+            sync_marker: string | null;
         };
         /**
          * FilterPostResponse
@@ -48862,6 +49658,12 @@ export interface components {
              * @constant
              */
             origin: "scanning";
+            /**
+             * Sync Marker
+             * @description Origin marker of the form '<sender_url>|<author>|comment|<local_id>' when this comment is a copy pushed by a group sync bot. Only sync bots may post with a sync_marker.
+             * @default null
+             */
+            sync_marker: string | null;
         };
         /**
          * CommentPostResponse
@@ -49344,6 +50146,118 @@ export interface components {
              * @default null
              */
             explanation: string | null;
+        };
+        /** CampaignStepInput */
+        CampaignStepInput: {
+            /** Key */
+            key: string;
+            /** Phase */
+            phase: string;
+            /** Allocation Id */
+            allocation_id: number;
+            /** Start Minute */
+            start_minute: number;
+            /** End Minute */
+            end_minute: number;
+            /** Payload */
+            payload: {
+                [key: string]: unknown;
+            };
+            /**
+             * Auto Send
+             * @default false
+             */
+            auto_send: boolean;
+            /**
+             * Counterpart
+             * @default null
+             * @enum {string|null}
+             */
+            counterpart: "candidate" | "confirmed" | null;
+            /**
+             * Check Observability
+             * @default false
+             */
+            check_observability: boolean;
+            /**
+             * Start After
+             * @default null
+             */
+            start_after: string | null;
+            /**
+             * Cancel If Observed
+             * @default null
+             */
+            cancel_if_observed: string | null;
+            /**
+             * Fallback For
+             * @default null
+             */
+            fallback_for: string | null;
+        };
+        /** GwTriggerCriteria */
+        GwTriggerCriteria: {
+            /**
+             * Max Area Deg2
+             * @default 300
+             */
+            max_area_deg2: number;
+            /**
+             * Max Distance Mpc
+             * @default 300
+             */
+            max_distance_mpc: number | null;
+            /**
+             * Min Has Ns
+             * @default 0.5
+             */
+            min_has_ns: number;
+            /**
+             * Require Grb
+             * @default false
+             */
+            require_grb: boolean;
+            /**
+             * Require Broker Match
+             * @default false
+             */
+            require_broker_match: boolean;
+        };
+        /** CampaignPlanInput */
+        CampaignPlanInput: {
+            /** Group Id */
+            group_id: number;
+            /**
+             * Enabled
+             * @default true
+             */
+            enabled: boolean;
+            /**
+             * Trigger Type
+             * @default gw
+             * @constant
+             */
+            trigger_type: "gw";
+            criteria?: components["schemas"]["GwTriggerCriteria"];
+            /** Broker Filter Ids */
+            broker_filter_ids?: number[];
+            /** Steps */
+            steps?: components["schemas"]["CampaignStepInput"][];
+        };
+        /** CampaignDecision */
+        CampaignDecision: {
+            /**
+             * Action
+             * @enum {string}
+             */
+            action: "approve" | "stop" | "confirm_execution";
+            /**
+             * Step
+             * @default null
+             */
+            step: string | null;
+            /** Observation Ids */
+            observation_ids?: number[];
         };
         /**
          * GcnAssociationRuleBody
@@ -51228,6 +52142,70 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
+        /** ObservationAirmassSample */
+        ObservationAirmassSample: {
+            /**
+             * Ra
+             * @description ICRS right ascension in degrees.
+             */
+            ra: number;
+            /**
+             * Dec
+             * @description ICRS declination in degrees.
+             */
+            dec: number;
+            /**
+             * Utc
+             * @description ISO UTC observation timestamp.
+             * @default null
+             */
+            utc: string | null;
+            /**
+             * Jd
+             * @description UTC Julian Date.
+             * @default null
+             */
+            jd: number | null;
+        };
+        /** ObservationAirmassPostBody */
+        ObservationAirmassPostBody: {
+            /**
+             * Telescope Id
+             * @default null
+             */
+            telescope_id: number | null;
+            /**
+             * Instrument Id
+             * @default null
+             */
+            instrument_id: number | null;
+            /** Samples */
+            samples: components["schemas"]["ObservationAirmassSample"][];
+        };
+        /** ObservationAirmassEstimate */
+        ObservationAirmassEstimate: {
+            /** Ra */
+            ra: number;
+            /** Dec */
+            dec: number;
+            /** Utc */
+            utc: string;
+            /** Altitude Deg */
+            altitude_deg: number;
+            /** Airmass */
+            airmass: number | null;
+        };
+        /** ObservationAirmassResponse */
+        ObservationAirmassResponse: {
+            /** Telescope Id */
+            telescope_id: number;
+            /** Telescope */
+            telescope: string;
+            /** Method */
+            method: string;
+            /** Samples */
+            samples: components["schemas"]["ObservationAirmassEstimate"][];
+        };
         /**
          * ObservationASCIIFilePostBody
          * @description Request body for uploading observations from an ASCII file.
@@ -51862,6 +52840,12 @@ export interface components {
              * @default null
              */
             e_magref: (number | (number | null)[]) | null;
+            /**
+             * Sync Marker
+             * @description Origin marker '<sender_url>|<author>|photometry|<local_id>' when this point is a copy pushed by a group sync bot. Only sync bots may post with a sync_marker; exactly one photometry row is required when set.
+             * @default null
+             */
+            sync_marker: string | null;
         };
         /**
          * PhotometryPostResponse
@@ -53165,6 +54149,11 @@ export interface components {
             autosave: boolean | null;
             /** @default null */
             stream: components["schemas"]["StreamResponse"];
+            /**
+             * Sync Marker
+             * @default null
+             */
+            sync_marker: string | null;
         };
         /**
          * GroupMemberResponse
@@ -54056,6 +55045,11 @@ export interface components {
              */
             group_ids: number[] | null;
         };
+        /** SourceAllocationTriggerPutBody */
+        SourceAllocationTriggerPutBody: {
+            /** Triggered */
+            triggered: boolean;
+        };
         /**
          * SourcePostBody
          * @description Request body for saving a new (or existing) source.
@@ -54275,6 +55269,12 @@ export interface components {
             saver_per_group_id: {
                 [key: string]: unknown;
             } | null;
+            /**
+             * Sync Marker
+             * @description Origin marker '<sender_url>|<author>|source|<local_id>' when this save is pushed by a group sync bot. Only sync bots may post with a sync_marker; exactly one group_id is required when set.
+             * @default null
+             */
+            sync_marker: string | null;
         };
         /**
          * SourcePatchBody
@@ -56335,6 +57335,12 @@ export interface components {
              */
             background_url: string | null;
             /**
+             * Features
+             * @description Optional views shown while the team is active.
+             * @default null
+             */
+            features: ("annotation_explorer" | "observation_log" | "2mass")[] | null;
+            /**
              * Group Ids
              * @description IDs of the groups making up the team. The current user must be an admin of each group added to the team.
              */
@@ -56398,6 +57404,12 @@ export interface components {
              * @default null
              */
             background_url: string | null;
+            /**
+             * Features
+             * @description Optional views shown while the team is active.
+             * @default null
+             */
+            features: ("annotation_explorer" | "observation_log" | "2mass")[] | null;
             /**
              * Group Ids
              * @description When provided, replaces the team's groups; the user must be an admin of each group added or removed.
@@ -56597,7 +57609,7 @@ export interface components {
             data: string;
             /**
              * Ttype
-             * @description Thumbnail type. Must be one of 'new', 'ref', 'sub', 'sdss', 'dr8', 'new_gz', 'ref_gz', 'sub_gz'
+             * @description Thumbnail type: 'new', 'ref' or 'sub' for an alert's science, reference and difference cutouts; 'cutout' for any other image of the object (e.g. from Roman or ALMA), of which an object can carry several; or an archival type ('sdss', 'dr8', 'ls', 'ps1', ...).
              */
             ttype: string;
             /**
@@ -56606,6 +57618,18 @@ export interface components {
              * @default null
              */
             survey: string | null;
+            /**
+             * Label
+             * @description Title shown on the thumbnail in place of its type, e.g. 'Roman F213' or 'ALMA 225 GHz continuum'; at most 64 characters. Required for 'cutout' thumbnails. Posting again with the same obj_id, ttype, survey and label replaces that image.
+             * @default null
+             */
+            label: string | null;
+            /**
+             * Field Of View
+             * @description Side of the image on the sky, in arcseconds, when it differs from the survey's usual cutout size.
+             * @default null
+             */
+            field_of_view: number | null;
         };
         /**
          * ThumbnailPostResponse

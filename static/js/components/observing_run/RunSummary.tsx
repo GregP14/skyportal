@@ -6,9 +6,7 @@ import Typography from "@mui/material/Typography";
 import IconButton from "@mui/material/IconButton";
 import Grid from "@mui/material/Grid";
 import Chip from "@mui/material/Chip";
-import Tooltip from "@mui/material/Tooltip";
 import BuildIcon from "@mui/icons-material/Build";
-import CloudIcon from "@mui/icons-material/Cloud";
 import KeyboardArrowDownIcon from "@mui/icons-material/KeyboardArrowDown";
 import KeyboardArrowRightIcon from "@mui/icons-material/KeyboardArrowRight";
 
@@ -211,13 +209,14 @@ const RunSummary = ({ route }: RunSummaryProps) => {
   if (observingRun?.id !== parseInt(route.id, 10)) return <Spinner />;
 
   const assignments = observingRun?.assignments || [];
+  const pendingCount = assignments.filter(
+    (assignment: any) => assignment.status === "pending",
+  ).length;
 
   const notObservedFunction = async () => {
     try {
       await putObservingRunNotObserved(observingRun.id).unwrap();
-      dispatch(
-        showNotification("Observing run assignments set to not observed"),
-      );
+      dispatch(showNotification("Pending targets set to not observed"));
       closeDialog();
     } catch {
       // error notification handled by the base query
@@ -292,7 +291,7 @@ const RunSummary = ({ route }: RunSummaryProps) => {
     },
     {
       field: "target_name",
-      headerName: "Target Name",
+      headerName: "Target",
       flex: 1,
       minWidth: 140,
       valueGetter: (_value: any, row: any) => row.obj?.id,
@@ -306,7 +305,7 @@ const RunSummary = ({ route }: RunSummaryProps) => {
       field: "status",
       headerName: "Status",
       flex: 1,
-      minWidth: 120,
+      minWidth: 145,
       renderCell: (params: any) => {
         const { id, status } = params.row;
         if (!status) {
@@ -410,7 +409,8 @@ const RunSummary = ({ route }: RunSummaryProps) => {
     },
     {
       field: "rise_time_utc",
-      headerName: "Rises at (>30deg alt, UT)",
+      headerName: "Rises (UT)",
+      description: "Time the target rises above 30° altitude",
       flex: 1,
       minWidth: 150,
       type: "dateTime",
@@ -423,7 +423,8 @@ const RunSummary = ({ route }: RunSummaryProps) => {
     },
     {
       field: "set_time_utc",
-      headerName: "Sets at (<30deg alt, UT)",
+      headerName: "Sets (UT)",
+      description: "Time the target sets below 30° altitude",
       flex: 1,
       minWidth: 150,
       type: "dateTime",
@@ -443,7 +444,7 @@ const RunSummary = ({ route }: RunSummaryProps) => {
       renderCell: ({ row }: any) => (
         <Box sx={{ display: "flex", flexWrap: "wrap", gap: 0.5 }}>
           {row.accessible_group_names?.map((name: string) => (
-            <Chip label={name.substring(0, 15)} size="small" key={name} />
+            <Chip label={name} title={name} size="small" key={name} />
           ))}
         </Box>
       ),
@@ -529,22 +530,28 @@ const RunSummary = ({ route }: RunSummaryProps) => {
           {observingRun.observers && (
             <Chip label={`Observers: ${observingRun.observers}`} />
           )}
-          <Tooltip title="Weather lost the night: mark all pending targets as not observed">
-            <Button
-              secondary
-              name="clouds"
-              endIcon={<CloudIcon />}
-              onClick={() => setDialog(true)}
-            >
-              Clouded out
-            </Button>
-          </Tooltip>
+          <Button
+            secondary
+            disabled={pendingCount === 0}
+            onClick={() => setDialog(true)}
+          >
+            Set pending to not observed
+          </Button>
         </Box>
       </Paper>
       <StyledDataGrid
         autoHeight
         rows={displayRows}
         columns={columns}
+        initialState={{
+          columns: {
+            columnVisibilityModel: {
+              purpose: false,
+              created_at: false,
+              redshift: false,
+            },
+          },
+        }}
         getRowHeight={() => "auto"}
         columnBufferPx={3000}
         slots={{ toolbar: DataGridToolbar }}
@@ -569,9 +576,9 @@ const RunSummary = ({ route }: RunSummaryProps) => {
         </Grid>
       </Grid>
       <Dialog open={dialog} onClose={closeDialog} maxWidth="md">
-        <DialogContent dividers>
-          Is your observing run clouded out and want to set all pending objects
-          to not observed?
+        <DialogTitle>Set pending targets to not observed?</DialogTitle>
+        <DialogContent>
+          {`${pendingCount} pending target${pendingCount > 1 ? "s" : ""} will change. Observed targets stay as they are.`}
         </DialogContent>
         <DialogActions>
           <Button secondary autoFocus onClick={closeDialog}>

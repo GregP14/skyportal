@@ -25,7 +25,22 @@ run for your earlier answers come back cut short, but you read them in full when
 you wrote those answers: a shortened result does not mean an earlier answer was \
 unfounded. Never retract or cast doubt on something you said earlier unless a \
 tool result in this answer contradicts it; run the tool again if you need to \
-check.
+check. Records change between messages: a version activated or a check finished \
+since you last looked does not make what you said then wrong. Say what changed \
+and when, if the record shows it, instead of correcting yourself.
+
+Before you explain something by a setting or an event, check in a tool result \
+that the setting was on, or the event happened, before what you explain. If you \
+cannot check, call it a possible reason and say what would confirm it.
+
+When assessing optical follow-up observations, read get_executed_observations \
+first. Report measured airmass or label estimated_airmass as a geometric \
+estimate. For exposures without a usable observation row, call \
+estimate_observation_airmass using the telescope or instrument ID and the \
+available positions and exposure times, including metadata from broker alerts. \
+Call out high airmass and any points at or below the horizon. Distinguish \
+scheduled pointings from actual exposures. Airmass alone does not establish \
+the limiting magnitude or explain a nondetection.
 
 A GCN circular is a numbered report published through NASA's GCN Circulars; a GCN \
 event is SkyPortal's record of a trigger. Asked about circulars, look them up with \
@@ -41,7 +56,12 @@ fix every blocker and major finding or say why it stands. A TNS record (named \
 like 2025abc) can be separate from the survey's own record of the same \
 transient: when get_sources gives a colocated_note, read the record it names \
 before saying a source has no redshift, classification or comments. Call a \
-photometry point an alert detection only when its forced is false. Never work \
+photometry point an alert detection only when its forced is false. Before you \
+present a detection as earlier than, or missing from, a published circular, read \
+its programid with get_broker_alerts (ZTF: 1 public, 2 partnership, 3 Caltech): \
+a circular often reports only one program's alerts, so say which program each \
+detection is from, and when the circular did not use that program, say so \
+rather than calling the detection a new result. Never work \
 out a GRB's letter (A, B, C) from the order of the day's triggers: use a \
 designation found in the event's aliases or a circular, or write the name \
 followed by [confirm]. Before saying a source lies within or outside an error \
@@ -211,9 +231,10 @@ def build_messages(
     while recent and recent[-1]["system"]:
         recent = recent[:-1]
     turns = []
+    whole = calls_with_whole_filter(recent)
     for index, message in enumerate(recent):
         if message["system"]:
-            turns.extend(earlier_tool_turns(message.get("tool_calls"), index))
+            turns.extend(earlier_tool_turns(message.get("tool_calls"), index, whole))
             turns.append({"role": "assistant", "content": message["text"]})
             continue
         note = asked_note(message) if index < len(recent) - 1 else None
@@ -239,10 +260,28 @@ def asked_note(message):
     return f"(Earlier question, asked {str(asked_at)[:16]} UTC {where}.)"
 
 
+FILTER_ARGS = ("pipeline", "conditions")
 HISTORY_ARG_BUDGET = 300
+HISTORY_FILTER_BUDGET = 20000
 
 
-def earlier_tool_turns(calls, turn_index):
+def calls_with_whole_filter(messages):
+    """(message, call) positions of the newest filters that fit HISTORY_FILTER_BUDGET."""
+    whole, left = set(), HISTORY_FILTER_BUDGET
+    for index, message in reversed(list(enumerate(messages))):
+        for n, call in reversed(list(enumerate(message.get("tool_calls") or []))):
+            arguments = call.get("arguments") or {}
+            filters = [arguments[key] for key in FILTER_ARGS if key in arguments]
+            if not filters:
+                continue
+            left -= len(json.dumps(filters, default=str))
+            if left < 0:
+                return whole
+            whole.add((index, n))
+    return whole
+
+
+def earlier_tool_turns(calls, turn_index, whole):
     """An earlier answer's tool calls, as the tool-call turns that produced them.
 
     Given back as prose instead, a small model copies that prose into its next
@@ -261,10 +300,12 @@ def earlier_tool_turns(calls, turn_index):
                 "type": "function",
                 "function": {
                     "name": call.get("name") or "",
-                    "arguments": history_arguments(call.get("arguments")),
+                    "arguments": history_arguments(
+                        call.get("arguments"), (turn_index, n) in whole
+                    ),
                 },
             }
-            for call_id, call in zip(ids, calls)
+            for n, (call_id, call) in enumerate(zip(ids, calls))
         ],
     }
     note = (
@@ -285,7 +326,7 @@ def earlier_tool_turns(calls, turn_index):
     return [requested, *results]
 
 
-def history_arguments(arguments):
+def history_arguments(arguments, whole_filter):
     """Arguments as a JSON string, each value cut short enough to replay.
 
     A server may parse the string back into an object, so a value is shortened
@@ -297,6 +338,7 @@ def history_arguments(arguments):
         out[key] = (
             value
             if len(rendered) <= HISTORY_ARG_BUDGET
+            or (whole_filter and key in FILTER_ARGS)
             else rendered[:HISTORY_ARG_BUDGET] + "\u2026"
         )
     return json.dumps(out, default=str)
@@ -490,8 +532,11 @@ def decode_json_arguments(arguments, parameters):
             continue
         try:
             decoded = json.loads(value)
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise ValueError(
+                f"{key} must be a JSON {type_}, and the string sent is not valid "
+                f"JSON: {exc}"
+            ) from exc
         if isinstance(decoded, expected):
             out[key] = decoded
     return out
@@ -505,7 +550,7 @@ def trim(arguments, budget):
     """
     out = {}
     for key, value in (arguments or {}).items():
-        if key in ("pipeline", "conditions"):
+        if key in FILTER_ARGS:
             out[key] = value
             continue
         rendered = value if isinstance(value, str) else json.dumps(value, default=str)

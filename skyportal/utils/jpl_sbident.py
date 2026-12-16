@@ -18,6 +18,7 @@ a service on.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from math import dist
 
 import requests
 
@@ -26,6 +27,7 @@ from baselayer.log import make_log
 log = make_log("jpl_sbident")
 
 API_URL = "https://ssd-api.jpl.nasa.gov/sb_ident.api"
+MPC_ORBIT_URL = "https://data.minorplanetcenter.net/api/get-orb"
 
 # The precise pass is minutes of work on JPL's side; a request handler would be
 # long gone before it answers.
@@ -74,9 +76,10 @@ async def obscode_for_survey(session, survey):
 class JPLSBIdentError(Exception):
     """The identification could not be completed."""
 
-    def __init__(self, message, transient=False):
+    def __init__(self, message, transient=False, throttled=False):
         super().__init__(message)
         self.transient = transient
+        self.throttled = throttled
 
 
 def _sexagesimal(degrees, is_ra):
@@ -133,6 +136,12 @@ def parse_matches(payload, max_arcsec=DEFAULT_MATCH_ARCSEC):
     dec_rate_at = next(
         (i for i, f in enumerate(fields) if f.startswith("Dec rate")), None
     )
+    ra_offset_at = next(
+        (i for i, f in enumerate(fields) if f.startswith("Dist. from center RA")), None
+    )
+    dec_offset_at = next(
+        (i for i, f in enumerate(fields) if f.startswith("Dist. from center Dec")), None
+    )
 
     matches = []
     for row in rows:
@@ -145,7 +154,12 @@ def parse_matches(payload, max_arcsec=DEFAULT_MATCH_ARCSEC):
                 match["magnitude"] = float(row[magnitude_at])
             except (TypeError, ValueError):
                 pass
-        for key, index in (("ra_rate", ra_rate_at), ("dec_rate", dec_rate_at)):
+        for key, index in (
+            ("ra_rate", ra_rate_at),
+            ("dec_rate", dec_rate_at),
+            ("ra_offset_arcsec", ra_offset_at),
+            ("dec_offset_arcsec", dec_offset_at),
+        ):
             if index is not None and index < len(row):
                 try:
                     match[key] = float(row[index])
@@ -197,6 +211,7 @@ def identify(
         raise JPLSBIdentError(
             f"JPL returned {response.status_code}",
             transient=response.status_code == 429 or response.status_code >= 500,
+            throttled=response.status_code == 429,
         )
     try:
         payload = response.json()
@@ -258,6 +273,11 @@ MAX_RATE_DIFFERENCE_ARCSEC_PER_HOUR = 3.0
 # Below this a hit is simply where it was predicted to be, and the offset test
 # has nothing to say.
 CLOSE_ENOUGH_ARCSEC = 10.0
+MAX_WELL_KNOWN_OFFSET_ARCSEC = 3.0
+# The MPC uncertainty up to which an orbit cannot be that far off, as in BOOM.
+# MPC leaves U at 0 on some single-opposition orbits it never rated.
+MAX_WELL_KNOWN_U = 2
+MIN_WELL_KNOWN_OPPOSITIONS = 2
 MIN_DRIFT_BASELINE_DAYS = 0.5
 
 
@@ -292,11 +312,16 @@ def identify_across_arc(matches_by_epoch, detections):
             by_name.setdefault(match["name"], []).append({**match, "jd": epoch_jd})
 
     track_ra_rate, track_dec_rate = _track_rates(detections)
+    n_epochs = len(matches_by_epoch)
     verdicts = []
     for name, hits in by_name.items():
         offsets = [h["offset_arcsec"] for h in hits]
         drift = max(offsets) - min(offsets)
+        if all("ra_offset_arcsec" in h and "dec_offset_arcsec" in h for h in hits):
+            positions = [(h["ra_offset_arcsec"], h["dec_offset_arcsec"]) for h in hits]
+            drift = max(dist(a, b) for a in positions for b in positions)
         nearest = min(offsets)
+        crossed = len(hits) < n_epochs or drift > MAX_OFFSET_DRIFT_ARCSEC
         baseline = max(h["jd"] for h in hits) - min(h["jd"] for h in hits)
         rates = [h for h in hits if h.get("ra_rate") is not None]
         rate_difference = None
@@ -306,15 +331,26 @@ def identify_across_arc(matches_by_epoch, detections):
                 for h in rates
             )
 
+        if crossed and nearest <= CLOSE_ENOUGH_ARCSEC:
+            identified = True
+            close = sum(offset <= CLOSE_ENOUGH_ARCSEC for offset in offsets)
+            reason = (
+                f"within {nearest:.0f} arcsec at only {close} of {n_epochs} "
+                "epochs, so part of the track is this object"
+            )
+        elif len(hits) < n_epochs:
+            identified = False
+            reason = (
+                f"seen at {nearest:.0f} arcsec at only {len(hits)} of {n_epochs} "
+                "epochs, so it drifted out of the cone between them"
+            )
         # One epoch says nothing about drift, so proximity is all there is.
-        if len(hits) < 2:
+        elif len(hits) < 2:
             identified = nearest <= CLOSE_ENOUGH_ARCSEC
             reason = (
                 f"within {nearest:.0f} arcsec of the prediction"
                 if identified
-                # The evidence is that it left the field, not the epoch count.
-                else f"seen once at {nearest:.0f} arcsec, so it drifted out of "
-                "the cone between epochs"
+                else f"{nearest:.0f} arcsec from the prediction at the only epoch asked"
             )
         elif nearest <= CLOSE_ENOUGH_ARCSEC:
             identified, reason = True, "where it was predicted to be"
@@ -340,6 +376,7 @@ def identify_across_arc(matches_by_epoch, detections):
                 "identified": identified,
                 "nearest_arcsec": round(nearest, 2),
                 "offset_drift_arcsec": round(drift, 2),
+                "crossed": crossed,
                 "rate_difference_arcsec_per_hour": (
                     round(rate_difference, 2) if rate_difference is not None else None
                 ),
@@ -354,6 +391,14 @@ def identify_across_arc(matches_by_epoch, detections):
             }
         )
     return sorted(verdicts, key=lambda v: v["nearest_arcsec"])
+
+
+def mpc_orbit_fit(name):
+    """MPC's orbit fit for a JPL name, "(2020 BD67)" or "1010 Marlene (A923 VH)"."""
+    desig = name.split()[0] if name[0].isdigit() else name.strip("()")
+    response = requests.get(MPC_ORBIT_URL, json={"desig": desig}, timeout=60)
+    response.raise_for_status()
+    return response.json()[0]["mpc_orb"][0]["orbit_fit_statistics"]
 
 
 def check_known_object(detections, obs_time_for, obscode="500", control=None, **kwargs):
@@ -382,18 +427,40 @@ def check_known_object(detections, obs_time_for, obscode="500", control=None, **
     control_query = pool.submit(identify_at, control) if control is not None else None
     pool.shutdown(wait=False)
 
-    per_epoch, errors = [], []
+    per_epoch, errors, throttled = [], [], False
     for jd, query in queries:
         try:
             found = query.result()
         except JPLSBIdentError as e:
             errors.append(str(e))
+            throttled = throttled or e.throttled
             continue
         per_epoch.append((jd, found))
 
     # Judged against the whole arc, not a radius: a known object can sit far
     # outside a stale prediction and still be the object.
     candidates = identify_across_arc(per_epoch, detections)
+    for c in candidates:
+        tolerance = (
+            MAX_WELL_KNOWN_OFFSET_ARCSEC if c["crossed"] else CLOSE_ENOUGH_ARCSEC
+        )
+        if not c["identified"] or c["nearest_arcsec"] <= tolerance:
+            continue
+        try:
+            fit = mpc_orbit_fit(c["name"])
+            well_known = (
+                fit["U_param"] <= MAX_WELL_KNOWN_U
+                and fit["nopp"] >= MIN_WELL_KNOWN_OPPOSITIONS
+            )
+        except Exception as e:
+            log(f"No MPC orbit fit for {c['name']}: {e}")
+            continue
+        if well_known:
+            c["identified"] = False
+            c["reason"] = (
+                f"its orbit (U={fit['U_param']:g}, {fit['nopp']} oppositions) is "
+                f"known too well to be {c['nearest_arcsec']:.0f} arcsec off"
+            )
     identified = [c for c in candidates if c["identified"]]
     nearby = [c for c in candidates if not c["identified"]]
 
@@ -414,6 +481,7 @@ def check_known_object(detections, obs_time_for, obscode="500", control=None, **
             "matches": [],
             "nearby": nearby,
             "errors": errors,
+            "throttled": throttled,
             "reason": f"JPL could not be queried: {errors[0]}",
         }
 
@@ -435,6 +503,7 @@ def check_known_object(detections, obs_time_for, obscode="500", control=None, **
             "verified": False,
             "matches": [],
             "errors": [str(e)],
+            "throttled": e.throttled,
             "reason": f"the control query failed, so a negative proves nothing: {e}",
         }
 
