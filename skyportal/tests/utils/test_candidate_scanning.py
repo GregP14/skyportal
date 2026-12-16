@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import csv
 import io
 import json
@@ -17,6 +18,7 @@ from skyportal.utils.candidate_scanning import (
     ScoringPolicy,
     compute_scan_score,
     detect_private_data,
+    extract_annotation_score,
     parse_model_response,
     scan_candidate,
     summarize_annotations,
@@ -40,7 +42,16 @@ def _load_sample_photometry() -> list[dict]:
             {"mjd": 60005.0, "mag": 19.0, "magerr": 0.07, "filter": "ztfr"},
         ]
 
-    numeric_fields = ("mjd", "jd", "mag", "magerr", "limiting_mag", "flux", "fluxerr", "zp")
+    numeric_fields = (
+        "mjd",
+        "jd",
+        "mag",
+        "magerr",
+        "limiting_mag",
+        "flux",
+        "fluxerr",
+        "zp",
+    )
     rows: list[dict] = []
     with csv_path.open("r", encoding="utf-8") as fh:
         reader = csv.DictReader(fh)
@@ -53,7 +64,9 @@ def _load_sample_photometry() -> list[dict]:
             parsed_row: dict = {"filter": cleaned.get("filter") or "ztfg"}
             for field in numeric_fields:
                 val = cleaned.get(field)
-                parsed_row[field] = float(val) if val not in (None, "", "None", "nan") else None
+                parsed_row[field] = (
+                    float(val) if val not in (None, "", "None", "nan") else None
+                )
             rows.append(parsed_row)
     return rows
 
@@ -162,12 +175,20 @@ def test_scan_candidate_fetches_remote_public_url_and_flags_missing():
     mock_resp.raise_for_status = MagicMock()
 
     thumbs = [
-        {"type": "new", "public_url": "https://fritz.science/static/thumbnails/new.png"},
-        {"type": "ref", "public_url": "https://fritz.science/static/thumbnails/ref.png"},
+        {
+            "type": "new",
+            "public_url": "https://fritz.science/static/thumbnails/new.png",
+        },
+        {
+            "type": "ref",
+            "public_url": "https://fritz.science/static/thumbnails/ref.png",
+        },
         # 'sub' intentionally missing
     ]
 
-    with patch("skyportal.utils.candidate_scanning.requests.get", return_value=mock_resp):
+    with patch(
+        "skyportal.utils.candidate_scanning.requests.get", return_value=mock_resp
+    ):
         result = scan_candidate(
             obj_id="ZTF26test002",
             thumbnails=thumbs,
@@ -219,3 +240,82 @@ def test_privacy_guard_blocks_external_endpoint_for_gramma(tmp_path: Path):
             annotations=[{"origin": "gramma:KN-PRODUCTION-ZTF"}],
             llm_config=external_only_cfg,
         )
+
+
+def test_scan_candidate_triptych_mode_and_missing_tile(tmp_path: Path):
+    thumbs = []
+    for idx, t_type in enumerate(("new", "sub")):  # 'ref' intentionally omitted
+        p = tmp_path / f"{t_type}.png"
+        p.write_bytes(_make_png_bytes((60 * idx, 140, 200)))
+        thumbs.append({"type": t_type, "file_uri": str(p)})
+
+    captured_messages: list[dict] = []
+
+    def fake_model(messages: list[dict]) -> str:
+        captured_messages.extend(messages)
+        return json.dumps(
+            {
+                "clean_point_source": True,
+                "defects": [],
+                "justification": "Point source visible in NEW and SUB panels.",
+            }
+        )
+
+    result = scan_candidate(
+        obj_id="ZTF26triptych01",
+        thumbnails=thumbs,
+        drb=0.8,
+        model_fn=fake_model,
+        use_triptych=True,
+    )
+
+    user_parts = captured_messages[1]["content"]
+    text_part = next(part["text"] for part in user_parts if part["type"] == "text")
+    image_parts = [part for part in user_parts if part["type"] == "image_url"]
+
+    assert "[NEW | REF | SUB]" in text_part
+    assert "Missing panels marked MISSING: ref" in text_part
+    assert len(image_parts) == 1
+
+    data_uri = image_parts[0]["image_url"]["url"]
+    raw_png = base64.b64decode(data_uri.split(",", 1)[1])
+    with Image.open(io.BytesIO(raw_png)) as composite:
+        assert composite.size == (352, 134)
+
+    assert result["missing_images"] == ["ref"]
+    assert result["score"] == 0.9
+    assert result["suggested_action"] == "save"
+
+
+def test_extract_annotation_score_and_fallback_scoring():
+    # 1. Classifier probability extraction when drb is absent
+    anns_transient = [
+        {"origin": "oracle_omni", "data": {"Transient": 0.92, "SN-Ia": 0.81}},
+        {
+            "origin": "JPL-sbident",
+            "data": {"sb_offset_arcsec": 145.0, "sb_n_matches": 1},
+        },
+    ]
+    ann_score, signals = extract_annotation_score(anns_transient)
+    assert ann_score == 0.92
+    assert any("oracle_omni:Transient=0.920" in s for s in signals)
+
+    scored = compute_scan_score(
+        drb=None,
+        clean_point_source=True,
+        defects=[],
+        annotations=anns_transient,
+    )
+    # 0.5 * 0.92 + 0.5 * 1.0 = 0.96 -> save
+    assert scored["score"] == 0.96
+    assert scored["score_source"] == "annotations+image"
+    assert scored["suggested_action"] == "save"
+
+    # 2. Solar system asteroid close match penalizes prior score
+    anns_asteroid = [
+        {"origin": "oracle_omni", "data": {"Transient": 0.60}},
+        {"origin": "JPL-sbident", "data": {"sb_offset_arcsec": 1.8, "sb_n_matches": 1}},
+    ]
+    ast_score, ast_signals = extract_annotation_score(anns_asteroid)
+    assert ast_score == 0.2
+    assert any("sb_offset=1.80arcsec" in s for s in ast_signals)

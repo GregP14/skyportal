@@ -21,7 +21,7 @@ from typing import Any
 from urllib.parse import urljoin, urlparse
 
 import requests
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFont, UnidentifiedImageError
 
 ALLOWED_DEFECTS = (
     "hot_pixel",
@@ -53,6 +53,7 @@ class ScoringPolicy:
     """Configurable weights and decision thresholds for deterministic candidate scoring."""
 
     drb_weight: float = 0.5
+    annotation_weight: float = 0.5
     image_weight: float = 0.5
     clean_base_score: float = 1.0
     unclean_base_score: float = 0.2
@@ -60,6 +61,7 @@ class ScoringPolicy:
     save_threshold: float = 0.75
     reject_threshold: float = 0.35
     renormalize_when_drb_missing: bool = True
+    use_annotation_score_when_drb_missing: bool = True
 
 
 @dataclass(frozen=True)
@@ -216,6 +218,60 @@ def _encode_image_bytes_to_data_uri(raw_bytes: bytes) -> str:
             return f"data:image/png;base64,{encoded}"
     except (UnidentifiedImageError, OSError, ValueError) as exc:
         raise ValueError(f"Invalid or unreadable image payload: {exc}") from exc
+
+
+def build_triptych_data_uri(
+    encoded_images: dict[str, str],
+    *,
+    tile_size: int = 112,
+    header_height: int = 18,
+    gap: int = 4,
+) -> str:
+    """Assemble (new, ref, sub) data URIs into a single labeled [NEW | REF | SUB] PNG."""
+    n_tiles = len(REQUIRED_THUMBNAIL_TYPES)
+    width = n_tiles * tile_size + (n_tiles + 1) * gap
+    height = header_height + tile_size + gap
+
+    canvas = Image.new("RGB", (width, height), color=(24, 28, 36))
+    draw = ImageDraw.Draw(canvas)
+    font = ImageFont.load_default()
+
+    for idx, t_type in enumerate(REQUIRED_THUMBNAIL_TYPES):
+        x0 = gap + idx * (tile_size + gap)
+        y_tile = header_height
+        data_uri = encoded_images.get(t_type)
+
+        if data_uri and "," in data_uri:
+            b64_payload = data_uri.split(",", 1)[1]
+            raw_bytes = base64.b64decode(b64_payload)
+            with Image.open(io.BytesIO(raw_bytes)) as tile_img:
+                resized = tile_img.convert("RGB").resize(
+                    (tile_size, tile_size), Image.Resampling.BILINEAR
+                )
+            canvas.paste(resized, (x0, y_tile))
+            header_label = t_type.upper()
+            header_color = (235, 240, 245)
+        else:
+            draw.rectangle(
+                [x0, y_tile, x0 + tile_size - 1, y_tile + tile_size - 1],
+                fill=(48, 56, 68),
+                outline=(110, 120, 135),
+            )
+            draw.text(
+                (x0 + 10, y_tile + (tile_size // 2) - 5),
+                "MISSING",
+                fill=(200, 208, 220),
+                font=font,
+            )
+            header_label = f"{t_type.upper()} (MISS)"
+            header_color = (245, 190, 90)
+
+        draw.text((x0 + 2, 3), header_label, fill=header_color, font=font)
+
+    buf = io.BytesIO()
+    canvas.save(buf, format="PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/png;base64,{encoded}"
 
 
 def _fetch_remote_bytes(
@@ -469,18 +525,23 @@ def build_scanning_messages(
     drb: float | None,
     ra: float | None = None,
     dec: float | None = None,
+    use_triptych: bool = False,
 ) -> list[dict[str, Any]]:
     """Build an OpenAI-compatible multimodal chat payload for candidate vetting."""
     system_prompt = (
-        "You are an expert time-domain astronomy assistant vetting transient alert cutouts "
-        "(new science image, historical reference image, and difference image sub = new - ref). "
-        "Inspect the cutouts carefully to distinguish genuine astrophysical point sources from "
-        "instrumental or subtraction artifacts.\n"
+        "You are an expert time-domain astronomy assistant vetting transient alert cutouts: "
+        "NEW (science image), REF (historical reference), and SUB (difference image = NEW - REF).\n"
+        "Compare the exact center of NEW, REF, and SUB alongside the light curve summary:\n"
+        "- clean_point_source = true: a compact, roughly circular bright source appears at the center of "
+        "NEW and SUB (absent or much fainter in REF), consistent with a real astrophysical transient.\n"
+        "- clean_point_source = false: the center of SUB shows pure background noise with no central source, "
+        "a strong dark-bright dipole from a misaligned/saturated star, or a sharp single-pixel/linear artifact.\n"
+        "- defects: list ONLY prominent artifacts affecting the central candidate from "
+        '["hot_pixel", "saturation", "cosmic_ray", "bad_subtraction", "misalignment"], or [] if clean.\n'
         "Respond ONLY with a valid JSON object matching this exact schema:\n"
         "{\n"
         '  "clean_point_source": boolean,\n'
-        '  "defects": array of strings chosen ONLY from ["hot_pixel", "saturation", '
-        '"cosmic_ray", "bad_subtraction", "misalignment"],\n'
+        '  "defects": array of strings,\n'
         '  "justification": string (1-2 concise technical sentences)\n'
         "}\n"
         "Do not output a numerical score or markdown commentary outside the JSON object."
@@ -493,6 +554,20 @@ def build_scanning_messages(
     )
     drb_str = f"{drb:.4f}" if drb is not None else "unavailable"
     available_order = [t for t in REQUIRED_THUMBNAIL_TYPES if t in encoded_images]
+    missing_order = [t for t in REQUIRED_THUMBNAIL_TYPES if t not in encoded_images]
+
+    if use_triptych:
+        missing_note = (
+            f" Missing panels marked MISSING: {', '.join(missing_order)}."
+            if missing_order
+            else ""
+        )
+        cutout_instruction = (
+            "Attached cutout image: single horizontal triptych [NEW | REF | SUB] "
+            f"from left to right.{missing_note}"
+        )
+    else:
+        cutout_instruction = f"Attached cutouts in order: {', '.join(available_order)}."
 
     user_text = (
         f"Candidate ID: {obj_id}\n"
@@ -500,17 +575,25 @@ def build_scanning_messages(
         f"Broker real-bogus score (drb): {drb_str}\n"
         f"Light curve summary: {photometry_summary}\n"
         f"Auto-annotations:\n{annotations_summary}\n\n"
-        f"Attached cutouts in order: {', '.join(available_order)}."
+        f"{cutout_instruction}"
     )
 
     user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
-    for t_type in available_order:
+    if use_triptych:
         user_content.append(
             {
                 "type": "image_url",
-                "image_url": {"url": encoded_images[t_type]},
+                "image_url": {"url": build_triptych_data_uri(encoded_images)},
             }
         )
+    else:
+        for t_type in available_order:
+            user_content.append(
+                {
+                    "type": "image_url",
+                    "image_url": {"url": encoded_images[t_type]},
+                }
+            )
 
     return [
         {"role": "system", "content": system_prompt},
@@ -627,11 +710,108 @@ def parse_model_response(raw_text: str) -> dict[str, Any]:
     }
 
 
+DIRECT_TRANSIENT_PROB_KEYS = (
+    "drb",
+    "rb",
+    "real_bogus",
+    "Transient",
+    "transient_prob",
+    "flare_confidence",
+)
+
+TRANSIENT_CLASS_PROB_KEYS = (
+    "SN-Ia",
+    "SN-II",
+    "SN-Ib/c",
+    "SLSN",
+    "TDE",
+    "oracle_p_SN-Ia",
+    "oracle_p_SN-II",
+    "oracle_p_SN-Ib/c",
+    "oracle_p_SLSN",
+    "flare_p_SN_Ia",
+    "flare_p_SN_CC",
+    "flare_p_SLSN",
+    "flare_p_TDE",
+    "fleet_p_SNIa",
+    "fleet_p_SNII",
+    "fleet_p_SNIbc",
+    "fleet_p_SNIIn",
+    "fleet_p_SNIIb",
+    "fleet_p_SLSNI",
+    "fleet_p_SLSNII",
+    "fleet_p_TDE",
+)
+
+
+def extract_annotation_score(
+    annotations: list[Any] | None,
+) -> tuple[float | None, list[str]]:
+    """Derive a normalized [0, 1] astrophysical prior score from broker/classifier annotations."""
+    if not annotations:
+        return None, []
+
+    classifier_scores: list[float] = []
+    signals: list[str] = []
+    solar_system_penalty = 0.0
+
+    for ann in annotations:
+        origin = str(_get_field(ann, "origin") or "unknown")
+        data = _get_field(ann, "data")
+        if not isinstance(data, dict) or not data:
+            continue
+
+        # Check for close Solar System minor planet crossmatch (e.g., JPL-sbident)
+        sb_offset = data.get("sb_offset_arcsec")
+        if isinstance(sb_offset, (int, float)) and not isinstance(sb_offset, bool):
+            if 0.0 <= float(sb_offset) < 5.0:
+                solar_system_penalty = max(solar_system_penalty, 0.4)
+                signals.append(f"{origin}:sb_offset={float(sb_offset):.2f}arcsec")
+
+        direct_val: float | None = None
+        for key in DIRECT_TRANSIENT_PROB_KEYS:
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                fval = float(val)
+                if 0.0 <= fval <= 1.0:
+                    direct_val = fval
+                    signals.append(f"{origin}:{key}={fval:.3f}")
+                    break
+
+        if direct_val is not None:
+            classifier_scores.append(direct_val)
+            continue
+
+        class_probs: list[float] = []
+        for key in TRANSIENT_CLASS_PROB_KEYS:
+            val = data.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                fval = float(val)
+                if 0.0 <= fval <= 1.0:
+                    class_probs.append(fval)
+
+        if class_probs:
+            summed = min(1.0, sum(class_probs))
+            classifier_scores.append(summed)
+            signals.append(f"{origin}:transient_sum={summed:.3f}")
+
+    if not classifier_scores and solar_system_penalty <= 0.0:
+        return None, []
+
+    base_prior = (
+        sum(classifier_scores) / len(classifier_scores) if classifier_scores else 0.5
+    )
+    final_prior = round(max(0.0, min(1.0, base_prior - solar_system_penalty)), 4)
+    return final_prior, list(dict.fromkeys(signals))
+
+
 def compute_scan_score(
     *,
     drb: float | None,
     clean_point_source: bool,
     defects: list[str],
+    annotations: list[Any] | None = None,
+    annotation_score: float | None = None,
     policy: ScoringPolicy | None = None,
 ) -> dict[str, Any]:
     """Deterministically compute image_quality, unified score, and suggested_action."""
@@ -639,6 +819,10 @@ def compute_scan_score(
     base_img = pol.clean_base_score if clean_point_source else pol.unclean_base_score
     raw_img_quality = base_img - pol.defect_penalty * len(defects)
     image_quality = max(0.0, min(1.0, raw_img_quality))
+
+    resolved_ann_score = annotation_score
+    if resolved_ann_score is None and annotations is not None:
+        resolved_ann_score, _ = extract_annotation_score(annotations)
 
     if drb is not None:
         clamped_drb = max(0.0, min(1.0, float(drb)))
@@ -650,8 +834,21 @@ def compute_scan_score(
                 pol.drb_weight * clamped_drb + pol.image_weight * image_quality
             ) / total_weight
         drb_available = True
+        score_source = "drb+image"
+    elif pol.use_annotation_score_when_drb_missing and resolved_ann_score is not None:
+        clamped_ann = max(0.0, min(1.0, float(resolved_ann_score)))
+        total_weight = pol.annotation_weight + pol.image_weight
+        if total_weight <= 0:
+            raw_score = image_quality
+        else:
+            raw_score = (
+                pol.annotation_weight * clamped_ann + pol.image_weight * image_quality
+            ) / total_weight
+        drb_available = False
+        score_source = "annotations+image"
     else:
         drb_available = False
+        score_source = "image_only"
         if pol.renormalize_when_drb_missing:
             raw_score = image_quality
         else:
@@ -671,6 +868,8 @@ def compute_scan_score(
         "score": score,
         "image_quality": image_quality,
         "drb_available": drb_available,
+        "annotation_score": resolved_ann_score,
+        "score_source": score_source,
         "suggested_action": suggested_action,
     }
 
@@ -692,6 +891,7 @@ def scan_candidate(
     llm_config: LLMProviderConfig | None = None,
     policy: ScoringPolicy | None = None,
     model_fn: ModelCallable | None = None,
+    use_triptych: bool = False,
 ) -> dict[str, Any]:
     """Run the end-to-end multimodal scanning pipeline on a single candidate."""
     is_private, privacy_reasons = detect_private_data(
@@ -718,6 +918,7 @@ def scan_candidate(
         drb=drb,
         ra=ra,
         dec=dec,
+        use_triptych=use_triptych,
     )
 
     if model_fn is not None:
@@ -733,6 +934,7 @@ def scan_candidate(
         drb=drb,
         clean_point_source=observations["clean_point_source"],
         defects=observations["defects"],
+        annotations=annotations,
         policy=policy,
     )
 
@@ -741,6 +943,8 @@ def scan_candidate(
         "score": scoring["score"],
         "drb": drb,
         "drb_available": scoring["drb_available"],
+        "annotation_score": scoring["annotation_score"],
+        "score_source": scoring["score_source"],
         "image_quality": scoring["image_quality"],
         "clean_point_source": observations["clean_point_source"],
         "defects": observations["defects"],

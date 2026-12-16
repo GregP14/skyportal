@@ -34,6 +34,7 @@ from skyportal.utils.candidate_scanning import (  # noqa: E402
     build_scanning_messages,
     compute_scan_score,
     detect_private_data,
+    extract_annotation_score,
     is_local_url,
     load_llm_config,
     parse_model_response,
@@ -105,7 +106,9 @@ def query_vlm_endpoint(
     return content, latency_s
 
 
-def load_manifest(manifest_path: Path, limit: int | None = None) -> list[dict[str, Any]]:
+def load_manifest(
+    manifest_path: Path, limit: int | None = None
+) -> list[dict[str, Any]]:
     """Load JSONL records from a benchmark manifest, optionally taking a balanced subset."""
     records: list[dict[str, Any]] = []
     with manifest_path.open("r", encoding="utf-8") as fh:
@@ -119,7 +122,9 @@ def load_manifest(manifest_path: Path, limit: int | None = None) -> list[dict[st
 
     # Build a balanced stratified sample between is_source=True and is_source=False
     positives = [r for r in records if (r.get("ground_truth") or {}).get("is_source")]
-    negatives = [r for r in records if not (r.get("ground_truth") or {}).get("is_source")]
+    negatives = [
+        r for r in records if not (r.get("ground_truth") or {}).get("is_source")
+    ]
     half = limit // 2
     sampled = positives[:half] + negatives[: limit - half]
     if len(sampled) < limit:
@@ -155,6 +160,7 @@ def evaluate_observations(
             drb=obs.get("drb"),
             clean_point_source=bool(obs["clean_point_source"]),
             defects=obs.get("defects") or [],
+            annotation_score=obs.get("annotation_score"),
             policy=policy,
         )
         action = res["suggested_action"]
@@ -193,7 +199,9 @@ def evaluate_observations(
     # Workload reduction: fraction of non-sources filtered out into 'reject'
     artifact_reject_rate = counts["false_reject"] / total_neg if total_neg else 0.0
     # Non-reject recall (real sources kept in save or review)
-    kept_real_rate = (counts["true_save"] + counts["true_review"]) / total_pos if total_pos else 0.0
+    kept_real_rate = (
+        (counts["true_save"] + counts["true_review"]) / total_pos if total_pos else 0.0
+    )
 
     # Science-weighted utility score for grid search:
     # - Rewards true saves (+2.0) and true artifact rejections (+1.5)
@@ -223,7 +231,9 @@ def evaluate_observations(
     }
 
 
-def grid_search_policy(observations: list[dict[str, Any]]) -> tuple[ScoringPolicy, dict[str, Any]]:
+def grid_search_policy(
+    observations: list[dict[str, Any]],
+) -> tuple[ScoringPolicy, dict[str, Any]]:
     """Find the ScoringPolicy maximizing astronomical utility on cached VLM observations."""
     best_policy = ScoringPolicy()
     best_metrics = evaluate_observations(observations, best_policy)
@@ -272,18 +282,28 @@ def print_report(
         )
 
     print("\nConfusion Matrix (Ground Truth vs Suggested Action):")
-    print(f"  Confirmed Sources (is_source=True,  n={metrics['total_positives']:2d}): "
-          f"save={c['true_save']:2d} | review={c['true_review']:2d} | reject={c['true_reject']:2d}")
-    print(f"  Unsaved/Rejected  (is_source=False, n={metrics['total_negatives']:2d}): "
-          f"save={c['false_save']:2d} | review={c['false_review']:2d} | reject={c['false_reject']:2d}")
+    print(
+        f"  Confirmed Sources (is_source=True,  n={metrics['total_positives']:2d}): "
+        f"save={c['true_save']:2d} | review={c['true_review']:2d} | reject={c['true_reject']:2d}"
+    )
+    print(
+        f"  Unsaved/Rejected  (is_source=False, n={metrics['total_negatives']:2d}): "
+        f"save={c['false_save']:2d} | review={c['false_review']:2d} | reject={c['false_reject']:2d}"
+    )
 
     print("\nKey Metrics:")
     print(f"  Save Precision:         {metrics['save_precision'] * 100:5.1f}%")
     print(f"  Save Recall:            {metrics['save_recall'] * 100:5.1f}%")
     print(f"  Save F1-Score:          {metrics['save_f1'] * 100:5.1f}%")
-    print(f"  Real Sources Kept:      {metrics['kept_real_rate'] * 100:5.1f}% (save + review)")
-    print(f"  Missed Real Rate:       {metrics['missed_real_rate'] * 100:5.1f}% (real -> reject)")
-    print(f"  Artifact Reject Rate:   {metrics['artifact_reject_rate'] * 100:5.1f}% (unsaved -> reject)")
+    print(
+        f"  Real Sources Kept:      {metrics['kept_real_rate'] * 100:5.1f}% (save + review)"
+    )
+    print(
+        f"  Missed Real Rate:       {metrics['missed_real_rate'] * 100:5.1f}% (real -> reject)"
+    )
+    print(
+        f"  Artifact Reject Rate:   {metrics['artifact_reject_rate'] * 100:5.1f}% (unsaved -> reject)"
+    )
     print(f"  Science Utility Score:  {metrics['utility']:+.4f}")
 
 
@@ -291,17 +311,41 @@ def run_benchmark(args: argparse.Namespace) -> None:
     """Execute VLM inference on the manifest (or reload cached observations) and calibrate."""
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    obs_path = Path(args.observations_file) if args.observations_file else (output_dir / "observations.jsonl")
+    default_obs_name = (
+        "observations_triptych.jsonl" if args.triptych else "observations.jsonl"
+    )
+    obs_path = (
+        Path(args.observations_file)
+        if args.observations_file
+        else (output_dir / default_obs_name)
+    )
 
     observations: list[dict[str, Any]] = []
 
     if args.calibrate_only:
         if not obs_path.exists():
             raise SystemExit(f"Error: Observations file not found: {obs_path}")
+        manifest_ann_scores: dict[str, float | None] = {}
+        manifest_path = Path(args.manifest)
+        if manifest_path.exists():
+            with manifest_path.open("r", encoding="utf-8") as mfh:
+                for line in mfh:
+                    if line.strip():
+                        rec = json.loads(line)
+                        ann_sc, _ = extract_annotation_score(rec.get("annotations"))
+                        manifest_ann_scores[rec["obj_id"]] = ann_sc
         with obs_path.open("r", encoding="utf-8") as fh:
             for line in fh:
                 if line.strip():
-                    observations.append(json.loads(line))
+                    obs_row = json.loads(line)
+                    if (
+                        obs_row.get("annotation_score") is None
+                        and obs_row.get("obj_id") in manifest_ann_scores
+                    ):
+                        obs_row["annotation_score"] = manifest_ann_scores[
+                            obs_row["obj_id"]
+                        ]
+                    observations.append(obs_row)
         print(f"Loaded {len(observations)} cached VLM observations from {obs_path}")
     else:
         manifest_path = Path(args.manifest).resolve()
@@ -330,7 +374,25 @@ def run_benchmark(args: argparse.Namespace) -> None:
             f"local={llm_config.local_base_url} ({llm_config.local_model})"
         )
 
-        with obs_path.open("w", encoding="utf-8") as out_fh:
+        completed_ids: set[str] = set()
+        if args.resume and obs_path.exists():
+            with obs_path.open("r", encoding="utf-8") as prev_fh:
+                for line in prev_fh:
+                    if not line.strip():
+                        continue
+                    prev_entry = json.loads(line)
+                    if not prev_entry.get("error"):
+                        observations.append(prev_entry)
+                        completed_ids.add(prev_entry["obj_id"])
+            if completed_ids:
+                records = [r for r in records if r["obj_id"] not in completed_ids]
+                print(
+                    f"Resuming: {len(completed_ids)} completed observations kept, "
+                    f"{len(records)} remaining."
+                )
+
+        file_mode = "a" if (args.resume and completed_ids) else "w"
+        with obs_path.open(file_mode, encoding="utf-8") as out_fh:
             for idx, rec in enumerate(records, start=1):
                 obj_id = rec["obj_id"]
                 is_source = bool((rec.get("ground_truth") or {}).get("is_source"))
@@ -356,6 +418,7 @@ def run_benchmark(args: argparse.Namespace) -> None:
                         drb=rec.get("drb"),
                         ra=rec.get("ra"),
                         dec=rec.get("dec"),
+                        use_triptych=args.triptych,
                     )
                     raw_text, latency_s = query_vlm_endpoint(
                         messages,
@@ -364,12 +427,14 @@ def run_benchmark(args: argparse.Namespace) -> None:
                         disable_thinking=args.disable_thinking,
                     )
                     parsed = parse_model_response(raw_text)
+                    ann_score, _ = extract_annotation_score(rec.get("annotations"))
                     entry = {
                         "obj_id": obj_id,
                         "is_source": is_source,
                         "is_private": is_private,
                         "privacy_reasons": privacy_reasons,
                         "drb": rec.get("drb"),
+                        "annotation_score": ann_score,
                         "clean_point_source": parsed["clean_point_source"],
                         "defects": parsed["defects"],
                         "justification": parsed["justification"],
@@ -392,7 +457,10 @@ def run_benchmark(args: argparse.Namespace) -> None:
                         "drb": rec.get("drb"),
                         "error": str(exc),
                     }
-                    print(f"[{idx:2d}/{len(records)}] {obj_id:<18} | ERROR: {exc}", file=sys.stderr)
+                    print(
+                        f"[{idx:2d}/{len(records)}] {obj_id:<18} | ERROR: {exc}",
+                        file=sys.stderr,
+                    )
 
                 observations.append(entry)
                 out_fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
@@ -400,24 +468,46 @@ def run_benchmark(args: argparse.Namespace) -> None:
 
         print(f"\nSaved raw VLM observations to {obs_path}")
 
-    latencies = [o["latency_s"] for o in observations if not o.get("error") and "latency_s" in o]
+    latencies = [
+        o["latency_s"] for o in observations if not o.get("error") and "latency_s" in o
+    ]
     errors = [o for o in observations if o.get("error")]
     if errors:
-        print(f"Warning: {len(errors)}/{len(observations)} candidates failed during VLM inference.")
+        print(
+            f"Warning: {len(errors)}/{len(observations)} candidates failed during VLM inference."
+        )
 
     default_policy = ScoringPolicy()
     default_metrics = evaluate_observations(observations, default_policy)
-    print_report("BASELINE RESULTS (Default ScoringPolicy)", default_policy, default_metrics, latencies)
+    print_report(
+        "BASELINE RESULTS (Default ScoringPolicy)",
+        default_policy,
+        default_metrics,
+        latencies,
+    )
 
     best_policy, best_metrics = grid_search_policy(observations)
-    print_report("CALIBRATED RESULTS (Grid-Search Optimal ScoringPolicy)", best_policy, best_metrics)
+    print_report(
+        "CALIBRATED RESULTS (Grid-Search Optimal ScoringPolicy)",
+        best_policy,
+        best_metrics,
+    )
 
-    summary_path = output_dir / "calibration_report.json"
+    report_name = (
+        "calibration_report_triptych.json"
+        if args.triptych
+        else "calibration_report.json"
+    )
+    summary_path = output_dir / report_name
     report_payload = {
         "default_policy": asdict(default_policy),
-        "default_metrics": {k: v for k, v in default_metrics.items() if k != "scored_rows"},
+        "default_metrics": {
+            k: v for k, v in default_metrics.items() if k != "scored_rows"
+        },
         "calibrated_policy": asdict(best_policy),
-        "calibrated_metrics": {k: v for k, v in best_metrics.items() if k != "scored_rows"},
+        "calibrated_metrics": {
+            k: v for k, v in best_metrics.items() if k != "scored_rows"
+        },
         "latency_summary": {
             "count": len(latencies),
             "mean_s": round(statistics.mean(latencies), 3) if latencies else None,
@@ -492,6 +582,16 @@ def parse_args() -> argparse.Namespace:
         "--disable-thinking",
         action="store_true",
         help="Send chat_template_kwargs.enable_thinking=false (recommended on NRP qwen3/gemma).",
+    )
+    parser.add_argument(
+        "--triptych",
+        action="store_true",
+        help="Combine (new, ref, sub) into a single labeled [NEW | REF | SUB] horizontal image.",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Skip candidates already logged without error in observations file and append new ones.",
     )
     parser.add_argument(
         "--timeout",
