@@ -74,7 +74,7 @@ class LLMProviderConfig:
     local_base_url: str | None = None
     local_api_key: str = "ollama"
     local_model: str | None = None
-    timeout: float = 60.0
+    timeout: float = 360.0
     max_tokens: int = 400
     temperature: float = 0.1
 
@@ -196,6 +196,16 @@ def load_llm_config(skyportal_cfg: dict[str, Any] | None = None) -> LLMProviderC
         or (model if is_local_url(base_url) else None)
     )
 
+    env_timeout = os.environ.get("SCANNING_LLM_TIMEOUT")
+    if env_timeout not in (None, ""):
+        raw_timeout = env_timeout
+    elif assistant_cfg.get("scanning_timeout") is not None:
+        raw_timeout = assistant_cfg["scanning_timeout"]
+    elif assistant_cfg.get("request_timeout") is not None:
+        raw_timeout = assistant_cfg["request_timeout"]
+    else:
+        raw_timeout = 360.0
+
     return LLMProviderConfig(
         base_url=str(base_url).rstrip("/"),
         api_key=str(api_key),
@@ -203,7 +213,7 @@ def load_llm_config(skyportal_cfg: dict[str, Any] | None = None) -> LLMProviderC
         local_base_url=str(local_base_url).rstrip("/") if local_base_url else None,
         local_api_key=str(local_api_key),
         local_model=str(local_model) if local_model else None,
-        timeout=float(os.environ.get("SCANNING_LLM_TIMEOUT", 60.0)),
+        timeout=float(raw_timeout),
     )
 
 

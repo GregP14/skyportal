@@ -776,6 +776,8 @@ app:
     # Oldest messages are dropped first when a conversation outgrows this.
     max_context_messages: 40
     request_timeout: 300
+    # Timeout (seconds) for multimodal candidate scanning VLM calls (also covers local CPU Ollama).
+    scanning_timeout: 360
     stall_timeout: 45
     # Tried in order, each with base_url, model, api_key and temperature.
     fallback: []

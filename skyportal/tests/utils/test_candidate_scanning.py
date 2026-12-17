@@ -19,6 +19,7 @@ from skyportal.utils.candidate_scanning import (
     compute_scan_score,
     detect_private_data,
     extract_annotation_score,
+    load_llm_config,
     parse_model_response,
     scan_candidate,
     summarize_annotations,
@@ -326,3 +327,28 @@ def test_extract_annotation_score_and_fallback_scoring():
     ast_score, ast_signals = extract_annotation_score(anns_asteroid)
     assert ast_score == 0.2
     assert any("sb_offset=1.80arcsec" in s for s in ast_signals)
+
+
+def test_load_llm_config_timeout_precedence(monkeypatch):
+    monkeypatch.delenv("SCANNING_LLM_TIMEOUT", raising=False)
+
+    # 1. Default fallback when neither env nor config specifies a timeout
+    cfg_default = load_llm_config({"app.assistant": {}})
+    assert cfg_default.timeout == 360.0
+
+    # 2. Falls back to app.assistant.request_timeout when scanning_timeout is absent
+    cfg_req = load_llm_config({"app.assistant": {"request_timeout": 300}})
+    assert cfg_req.timeout == 300.0
+
+    # 3. Prefers app.assistant.scanning_timeout over request_timeout
+    cfg_scan = load_llm_config(
+        {"app.assistant": {"request_timeout": 300, "scanning_timeout": 420}}
+    )
+    assert cfg_scan.timeout == 420.0
+
+    # 4. SCANNING_LLM_TIMEOUT env var takes highest priority
+    monkeypatch.setenv("SCANNING_LLM_TIMEOUT", "180")
+    cfg_env = load_llm_config(
+        {"app.assistant": {"request_timeout": 300, "scanning_timeout": 420}}
+    )
+    assert cfg_env.timeout == 180.0
