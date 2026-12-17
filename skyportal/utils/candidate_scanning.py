@@ -56,10 +56,10 @@ class ScoringPolicy:
     annotation_weight: float = 0.5
     image_weight: float = 0.5
     clean_base_score: float = 1.0
-    unclean_base_score: float = 0.2
-    defect_penalty: float = 0.15
+    unclean_base_score: float = 0.35
+    defect_penalty: float = 0.10
     save_threshold: float = 0.75
-    reject_threshold: float = 0.35
+    reject_threshold: float = 0.25
     renormalize_when_drb_missing: bool = True
     use_annotation_score_when_drb_missing: bool = True
 

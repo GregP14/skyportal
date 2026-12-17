@@ -123,11 +123,18 @@ def test_compute_scan_score_with_and_without_drb():
     assert res_no_drb["suggested_action"] == "save"
     assert res_no_drb["drb_available"] is False
 
-    # With drb=None and unclean + 2 defects -> 0.2 - 0.30 = 0.0 (reject)
+    # With drb=None and unclean + 1 defect (e.g. host subtraction residual) -> 0.35 - 0.10 = 0.25 (review)
+    res_borderline = compute_scan_score(
+        drb=None, clean_point_source=False, defects=["bad_subtraction"]
+    )
+    assert res_borderline["score"] == pytest.approx(0.25)
+    assert res_borderline["suggested_action"] == "review"
+
+    # With drb=None and unclean + 2 defects -> 0.35 - 0.20 = 0.15 (reject)
     res_bogus = compute_scan_score(
         drb=None, clean_point_source=False, defects=["hot_pixel", "saturation"]
     )
-    assert res_bogus["score"] == 0.0
+    assert res_bogus["score"] == pytest.approx(0.15)
     assert res_bogus["suggested_action"] == "reject"
 
 

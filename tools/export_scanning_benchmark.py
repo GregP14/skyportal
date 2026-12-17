@@ -266,7 +266,7 @@ def fetch_page(
         if list_name:
             params["listName"] = list_name
     if group_ids:
-        params["groupIDs"] = group_ids
+        params["group_ids" if endpoint == "sources" else "groupIDs"] = group_ids
     if start_date:
         params["startDate"] = start_date
     if end_date:
