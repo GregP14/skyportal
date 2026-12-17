@@ -57,6 +57,7 @@ export interface TrackLookup {
   } | null;
   detections: TrackEpoch[];
   members_withheld: number;
+  other_surveys: Record<string, number>;
   known_object?: KnownObjectVerdict | null;
 }
 
@@ -195,7 +196,7 @@ export const movingObjectTrackApi = skyportalApi.injectEndpoints({
       ],
     }),
     submitTrackToMPC: build.mutation<
-      { id: number },
+      { id: number; trk_sub: string | null },
       {
         trackId: string;
         sharing_service_id: number;

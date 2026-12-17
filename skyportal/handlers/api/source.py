@@ -151,6 +151,7 @@ from .candidate.candidate import (
     update_withhold_from_tns_if_relevant,
 )
 from .color_mag import get_color_mag
+from .filter import LIST_FIELDS as FILTER_LIST_FIELDS
 from .photometry import (
     add_external_photometry,
     load_readable_annotations,
@@ -896,7 +897,9 @@ async def get_source(
             [
                 {
                     **c.to_dict(),
-                    "filter": c.filter.to_dict() if c.filter is not None else None,
+                    "filter": {f: getattr(c.filter, f) for f in FILTER_LIST_FIELDS}
+                    if c.filter is not None
+                    else None,
                 }
                 for c in candidates_for_source
             ],
@@ -988,6 +991,7 @@ async def get_source(
                         "obj_id": req.obj_id,
                         "survey": survey_from_object_id(req.obj_id),
                         "status": req.status,
+                        "purpose": req.purpose,
                         "payload": req.payload,
                         "created_at": req.created_at,
                         "allocation": {
@@ -1301,7 +1305,9 @@ async def post_source_async(data, user_id, session, refresh_source=True):
             # Sync path: find the row by marker first (retries, updates) and
             # leave a pre-existing local row untouched (design: "left as it is").
             marked_source = await session.scalar(
-                sa.select(Source).where(Source.sync_marker == marker)
+                sa.select(Source).where(
+                    Source.sync_marker == marker, Source.group_id == group.id
+                )
             )
             if marked_source is not None:
                 # Retry is a no-op: a local unsave must stick until the sender
@@ -2029,6 +2035,12 @@ class SourceHandler(BaseHandler):
 
         data = body.model_dump(exclude_unset=True)
         refresh_source = data.pop("refresh_source", True)
+        # Marked path: capture target group now; the sync service needs 'active' in the reply.
+        marked_group_id = None
+        if data.get("sync_marker") is not None:
+            group_ids = data.get("group_ids") or []
+            if len(group_ids) == 1:
+                marked_group_id = int(group_ids[0])
 
         async with self.AsyncSession() as session:
             try:
@@ -2044,6 +2056,16 @@ class SourceHandler(BaseHandler):
                 }
                 if len(warnings) > 0:
                     response_data["warnings"] = warnings
+                if marked_group_id is not None:
+                    active = await session.scalar(
+                        sa.select(Source.active).where(
+                            Source.obj_id == obj_id,
+                            Source.group_id == marked_group_id,
+                        )
+                    )
+                    response_data["active"] = (
+                        bool(active) if active is not None else False
+                    )
                 return self.success(data=response_data)
             except Exception as e:
                 return self.error(f"Failed to post source: {str(e)}")

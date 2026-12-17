@@ -18,6 +18,7 @@ from baselayer.log import make_log
 from ..models import Instrument
 from .calculations import great_circle_distance
 from .parse import is_null
+from .spectrum_pointing import pointing_offset
 from .survey import OBJECT_ID_PATTERNS
 
 env, cfg = load_env()
@@ -125,8 +126,8 @@ TNS_CLASSIFICATION_IDS = {
     "ic-norm": 5,
     "ib/c": 6,
     "ic-bl": 7,
-    "ib-ca-rich": 8,
-    "ca-rich": 8,
+    "ib-ca-rich": 115,
+    "ca-rich": 115,
     "ibn": 9,
     "type ii": 10,
     "ii-norm": 10,
@@ -221,10 +222,13 @@ def missing_spectrum_credits(spectrum):
     return missing
 
 
-def auto_report_blocker(spectrum):
+def auto_report_blocker(spectrum, obj):
     """Why a classification resting on this spectrum cannot go to TNS on its own, or None."""
     if not spectrum.auto_report_to_tns:
         return "spectrum not opted in"
+    offset = pointing_offset(spectrum, obj)
+    if offset is not None:
+        return f"spectrum taken {offset:.1f} degrees away"
     missing = missing_spectrum_credits(spectrum)
     if missing:
         return f"spectrum has no {', '.join(missing)}"

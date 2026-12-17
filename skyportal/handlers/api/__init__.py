@@ -91,7 +91,11 @@ from .data_access_request import (
     DuplicateSchedulingHandler,
     ScheduledObservationsHandler,
 )
-from .data_sharing import BulkDataShareHandler, SpectrumGroupsHandler
+from .data_sharing import (
+    BulkDataShareHandler,
+    PhotometryGroupsHandler,
+    SpectrumGroupsHandler,
+)
 from .db_stats import StatsHandler, StatsHistoryHandler
 from .deployment import DeploymentHandler, InstanceManagerHandler
 from .discussion import (
@@ -217,7 +221,7 @@ from .moving_object import (
     MovingObjectTrackMPCHandler,
 )
 from .mpc import ObjMPCHandler
-from .news_feed import NewsFeedHandler
+from .news_feed import NewsFeedActivityHandler, NewsFeedHandler
 from .obj import ObjAcknowledgmentHandler, ObjHandler, ObjPositionHandler
 from .observation import (
     ObservationAirmassHandler,

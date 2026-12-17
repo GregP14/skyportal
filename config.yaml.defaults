@@ -274,6 +274,8 @@ app:
 
   ps1_endpoint: https://catalogs.mast.stsci.edu/
 
+  spherex_endpoint: https://tda.astro.columbia.edu:8080
+
   # PS1 cutout service used to scrape the public thumbnail link for an Obj.
   # Set to an empty string to skip the HTTP call and use the
   # "currently_unavailable.png" placeholder (useful in tests).
@@ -372,6 +374,8 @@ app:
       component: discussion/Discussions
     - path: "/topics"
       component: topic/Topics
+    - path: "/newsfeed"
+      component: newsfeed/NewsFeedPage
     - path: "/data_access_requests"
       component: DataAccessRequestsPage
     - path: "/source_interests"
@@ -1071,6 +1075,7 @@ zygote:
     - health_monitor
     - rspack
     - status_server
+    - group_sync
 
 paper_corner:
   ads_token:
