@@ -31,6 +31,8 @@ ALLOWED_DEFECTS = (
     "misalignment",
 )
 REQUIRED_THUMBNAIL_TYPES = ("new", "ref", "sub")
+CONTEXT_THUMBNAIL_TYPES = ("dr8", "ls", "ps1", "sdss", "sm")
+ALL_SCAN_THUMBNAIL_TYPES = REQUIRED_THUMBNAIL_TYPES + CONTEXT_THUMBNAIL_TYPES
 DEFAULT_PRIVATE_KEYWORDS = (
     "gramma",
     "private",
@@ -76,7 +78,8 @@ class LLMProviderConfig:
     local_api_key: str = "ollama"
     local_model: str | None = None
     timeout: float = 360.0
-    max_tokens: int = 2048
+    max_tokens: int = 4096
+    thinking: bool = False
     temperature: float = 0.1
     trusted_private_hosts: tuple[str, ...] = DEFAULT_TRUSTED_PRIVATE_HOSTS
 
@@ -249,7 +252,17 @@ def load_llm_config(skyportal_cfg: dict[str, Any] | None = None) -> LLMProviderC
     elif assistant_cfg.get("scanning_max_tokens") is not None:
         raw_max_tokens = assistant_cfg["scanning_max_tokens"]
     else:
-        raw_max_tokens = 2048
+        raw_max_tokens = 4096
+
+    env_thinking = os.environ.get("SCANNING_LLM_THINKING")
+    if env_thinking not in (None, ""):
+        thinking = env_thinking.strip().lower() in ("1", "true", "yes", "on")
+    elif assistant_cfg.get("scanning_thinking") is not None:
+        thinking = bool(assistant_cfg["scanning_thinking"])
+    elif assistant_cfg.get("thinking") is not None:
+        thinking = bool(assistant_cfg["thinking"])
+    else:
+        thinking = False
 
     return LLMProviderConfig(
         base_url=str(base_url).rstrip("/"),
@@ -260,6 +273,7 @@ def load_llm_config(skyportal_cfg: dict[str, Any] | None = None) -> LLMProviderC
         local_model=str(local_model) if local_model else None,
         timeout=float(raw_timeout),
         max_tokens=int(raw_max_tokens),
+        thinking=thinking,
         trusted_private_hosts=trusted_private_hosts,
     )
 
@@ -453,19 +467,43 @@ def resolve_thumbnails(
     return encoded_images, missing_images
 
 
-def summarize_photometry(photometry: list[Any] | None) -> str:
-    """Summarize detections, upper limits, amplitude, filters, and rise/fade timing.
+ACTIVE_KN_FILTERS = (
+    "KN-PRODUCTION-ZTF",
+    "KN-COLOR",
+    "KN-COPY-ZTF",
+    "KN-PRODUCTION-LSST",
+)
+ACTIVE_KN_FILTERS_LOWER = {f.lower() for f in ACTIVE_KN_FILTERS}
 
-    Supports both pre-computed magnitudes (`mag`, `limiting_mag`) and raw flux
-    measurements (`flux`, `fluxerr`, `zp`) as stored in SkyPortal's Photometry model.
+
+def _short_band_name(filt: str) -> str:
+    low = filt.lower()
+    for prefix_str in ("lsst", "ztf", "ps1", "sdss", "des", "bessell"):
+        if low.startswith(prefix_str) and len(low) > len(prefix_str):
+            return low[len(prefix_str) :]
+    return low
+
+
+def summarize_photometry(
+    photometry: list[Any] | None,
+    photstats: list[dict[str, Any]] | None = None,
+    dm: float | None = None,
+) -> str:
+    """Build a rich astrophysical light-curve summary for kilonova vs contaminant triage.
+
+    Combines raw photometry (detections + non-detection upper limits), PhotStat rates,
+    per-band rise/decay slopes, multi-band color evolution, peak absolute magnitude,
+    and a compact chronological timeline of key epochs.
     """
-    if not photometry:
+    if not photometry and not photstats:
         return "No photometry points available."
 
-    detections: list[tuple[float, float, str]] = []
-    upper_limits: list[tuple[float, float, str]] = []
+    # Each detection: (mjd, mag, magerr, filt, inst)
+    detections: list[tuple[float, float, float | None, str, str]] = []
+    # Each upper limit: (mjd, lim_mag, filt, inst)
+    upper_limits: list[tuple[float, float, str, str]] = []
 
-    for point in photometry:
+    for point in photometry or []:
         mjd = _get_field(point, "mjd")
         if mjd is None:
             jd = _get_field(point, "jd")
@@ -482,19 +520,28 @@ def summarize_photometry(photometry: list[Any] | None) -> str:
             continue
 
         filt = str(_get_field(point, "filter") or "unknown")
+        inst = str(_get_field(point, "instrument_name") or _get_field(point, "origin") or "")
         mag = _get_field(point, "mag")
+        magerr_raw = _get_field(point, "magerr")
+        if magerr_raw is None:
+            magerr_raw = _get_field(point, "e_mag")
+        try:
+            magerr_f = float(magerr_raw) if magerr_raw is not None else None
+        except (TypeError, ValueError):
+            magerr_f = None
+
         lim_mag = _get_field(point, "limiting_mag")
 
         if mag is not None:
             try:
-                detections.append((mjd_f, float(mag), filt))
+                detections.append((mjd_f, float(mag), magerr_f, filt, inst))
                 continue
             except (TypeError, ValueError):
                 pass
 
         if lim_mag is not None:
             try:
-                upper_limits.append((mjd_f, float(lim_mag), filt))
+                upper_limits.append((mjd_f, float(lim_mag), filt, inst))
                 continue
             except (TypeError, ValueError):
                 pass
@@ -513,42 +560,203 @@ def summarize_photometry(photometry: list[Any] | None) -> str:
         if flux_f is not None and flux_f > 0:
             snr_ok = fluxerr_f is None or fluxerr_f <= 0 or (flux_f / fluxerr_f) >= 3.0
             if snr_ok:
-                detections.append((mjd_f, zp_f - 2.5 * math.log10(flux_f), filt))
+                calc_err = (
+                    round(1.0857 * fluxerr_f / flux_f, 3)
+                    if (fluxerr_f is not None and fluxerr_f > 0)
+                    else None
+                )
+                detections.append((mjd_f, zp_f - 2.5 * math.log10(flux_f), calc_err, filt, inst))
                 continue
 
         if fluxerr_f is not None and fluxerr_f > 0:
-            upper_limits.append((mjd_f, zp_f - 2.5 * math.log10(5.0 * fluxerr_f), filt))
+            upper_limits.append((mjd_f, zp_f - 2.5 * math.log10(5.0 * fluxerr_f), filt, inst))
 
-    if not detections:
+    if not detections and not photstats:
         if upper_limits:
             return f"0 detections ({len(upper_limits)} upper limits only)."
         return "No valid photometry measurements available."
 
+    lines: list[str] = []
     detections.sort(key=lambda x: x[0])
-    first_mjd, first_mag, _ = detections[0]
-    last_mjd, last_mag, _ = detections[-1]
-    peak_mjd, peak_mag, peak_filt = min(detections, key=lambda x: x[1])
-    faintest_mag = max(d[1] for d in detections)
-    amplitude = faintest_mag - peak_mag
-    duration_days = max(0.0, last_mjd - first_mjd)
-    time_to_peak = max(0.0, peak_mjd - first_mjd)
-    filters = sorted({d[2] for d in detections})
+    upper_limits.sort(key=lambda x: x[0])
 
-    parts = [
-        f"{len(detections)} detections ({len(upper_limits)} upper limits)",
-        f"filters={','.join(filters)}",
-        f"peak_mag={peak_mag:.2f} ({peak_filt})",
-        f"first_mag={first_mag:.2f}",
-        f"latest_mag={last_mag:.2f}",
-        f"amplitude={amplitude:.2f} mag",
-        f"span={duration_days:.2f} d",
-        f"time_to_peak={time_to_peak:.2f} d",
-    ]
-    return "; ".join(parts)
+    if detections:
+        first_mjd, first_mag, _, first_filt, _ = detections[0]
+        last_mjd, last_mag, _, last_filt, _ = detections[-1]
+        peak_mjd, peak_mag, _, peak_filt, _ = min(detections, key=lambda x: x[1])
+        faintest_mag = max(d[1] for d in detections)
+        amplitude = faintest_mag - peak_mag
+        duration_days = max(0.0, last_mjd - first_mjd)
+        time_to_peak = max(0.0, peak_mjd - first_mjd)
+        filters = sorted({d[3] for d in detections})
+        instruments = sorted({d[4] for d in detections if d[4]})
+
+        overview = [
+            f"{len(detections)} detections ({len(upper_limits)} upper limits)",
+            f"instruments={','.join(instruments) if instruments else 'unknown'}",
+            f"filters={','.join(filters)}",
+            f"peak_mag={peak_mag:.2f} ({peak_filt})",
+            f"first_mag={first_mag:.2f} ({first_filt})",
+            f"latest_mag={last_mag:.2f} ({last_filt})",
+            f"amplitude={amplitude:.2f} mag",
+            f"span={duration_days:.2f} d",
+            f"time_to_peak={time_to_peak:.2f} d",
+        ]
+        if dm is not None:
+            try:
+                abs_peak = peak_mag - float(dm)
+                overview.append(f"est_peak_abs_mag={abs_peak:.2f}")
+            except (TypeError, ValueError):
+                pass
+        lines.append("Overview: " + "; ".join(overview))
+
+        # Pre-detection upper limits (critical for explosion-time constraint)
+        pre_limits = [u for u in upper_limits if u[0] < first_mjd]
+        if pre_limits:
+            last_pre = pre_limits[-1]
+            dt_pre = first_mjd - last_pre[0]
+            recent_pre = [u for u in pre_limits if (first_mjd - u[0]) <= 14.0]
+            deepest_recent = max(recent_pre, key=lambda u: u[1]) if recent_pre else max(pre_limits, key=lambda u: u[1])
+            lines.append(
+                f"Pre-detection limits: last non-detection {dt_pre:.2f} d before first det "
+                f"(>{last_pre[1]:.2f} in {last_pre[2]}); deepest recent limit "
+                f">{deepest_recent[1]:.2f} ({deepest_recent[2]}, "
+                f"{first_mjd - deepest_recent[0]:.2f} d prior)"
+            )
+        else:
+            lines.append("Pre-detection limits: none recorded before first detection.")
+
+        # Per-band evolution & fade/rise slopes (mag/day; positive = fading, negative = brightening)
+        by_band: dict[str, list[tuple[float, float, float | None, str, str]]] = {}
+        for det in detections:
+            by_band.setdefault(det[3], []).append(det)
+
+        band_summaries: list[str] = []
+        for bname in sorted(by_band):
+            pts = by_band[bname]
+            b_peak = min(pts, key=lambda x: x[1])
+            b_first, b_last = pts[0], pts[-1]
+            b_span = b_last[0] - b_first[0]
+            rate_parts: list[str] = []
+            if b_span >= 0.2:
+                overall_rate = (b_last[1] - b_first[1]) / b_span
+                rate_parts.append(f"net_rate={overall_rate:+.2f} mag/d")
+            post_peak_dt = b_last[0] - b_peak[0]
+            if post_peak_dt >= 0.2:
+                fade_rate = (b_last[1] - b_peak[1]) / post_peak_dt
+                rate_parts.append(f"post_peak_fade={fade_rate:+.2f} mag/d")
+            rate_str = (", " + ", ".join(rate_parts)) if rate_parts else ""
+            band_summaries.append(
+                f"{bname} (n={len(pts)}, span={b_span:.1f}d, first={b_first[1]:.2f}, "
+                f"peak={b_peak[1]:.2f}, last={b_last[1]:.2f}{rate_str})"
+            )
+        lines.append("Per-band photometry: " + " | ".join(band_summaries))
+
+        # Multi-band near-simultaneous color evolution (within 1.0 day)
+        color_pairs = (("g", "r"), ("g", "i"), ("r", "i"), ("r", "z"))
+        by_short: dict[str, list[tuple[float, float]]] = {}
+        for det in detections:
+            by_short.setdefault(_short_band_name(det[3]), []).append((det[0], det[1]))
+
+        color_notes: list[str] = []
+        for b1, b2 in color_pairs:
+            pts1, pts2 = by_short.get(b1), by_short.get(b2)
+            if not pts1 or not pts2:
+                continue
+            matched: list[tuple[float, float]] = []
+            for mjd1, mag1 in pts1:
+                nearest = min(pts2, key=lambda x: abs(x[0] - mjd1))
+                if abs(nearest[0] - mjd1) <= 1.0:
+                    matched.append((mjd1, mag1 - nearest[1]))
+            if matched:
+                matched.sort(key=lambda x: x[0])
+                c_first_mjd, c_first = matched[0]
+                c_last_mjd, c_last = matched[-1]
+                if len(matched) >= 2 and (c_last_mjd - c_first_mjd) >= 0.3:
+                    dc_dt = (c_last - c_first) / (c_last_mjd - c_first_mjd)
+                    color_notes.append(
+                        f"{b1}-{b2}: {c_first:+.2f} -> {c_last:+.2f} mag "
+                        f"over {c_last_mjd - c_first_mjd:.1f}d ({dc_dt:+.2f} mag/d)"
+                    )
+                else:
+                    color_notes.append(f"{b1}-{b2}: {c_first:+.2f} mag (n={len(matched)})")
+        if color_notes:
+            lines.append("Color evolution: " + "; ".join(color_notes))
+
+        # Compact chronological timeline (up to 10 key detections + last pre-detection limit)
+        key_indices = {0, len(detections) - 1}
+        peak_idx = min(range(len(detections)), key=lambda i: detections[i][1])
+        key_indices.add(peak_idx)
+        if len(detections) <= 10:
+            chosen_indices = list(range(len(detections)))
+        else:
+            step = (len(detections) - 1) / 7.0
+            for k in range(8):
+                key_indices.add(round(k * step))
+            chosen_indices = sorted(key_indices)[:10]
+
+        timeline_items: list[str] = []
+        if pre_limits:
+            u_mjd, u_lim, u_filt, _ = pre_limits[-1]
+            timeline_items.append(f"t={u_mjd - first_mjd:+.1f}d {u_filt}>{u_lim:.2f}")
+        for idx in chosen_indices:
+            d_mjd, d_mag, d_err, d_filt, _ = detections[idx]
+            err_s = f"±{d_err:.2f}" if d_err is not None else ""
+            timeline_items.append(f"t={d_mjd - first_mjd:+.1f}d {d_filt}={d_mag:.2f}{err_s}")
+        lines.append("Key epochs (dt from 1st det): " + ", ".join(timeline_items))
+
+    # PhotStat summary (SkyPortal / Fritz pre-computed statistics)
+    if photstats:
+        ps = photstats[0] if isinstance(photstats[0], dict) else {}
+        ps_parts: list[str] = []
+        for key, label, fmt in (
+            ("num_det_global", "num_det", "{:.0f}"),
+            ("num_det_no_forced_phot_global", "num_det_no_fp", "{:.0f}"),
+            ("rise_rate", "rise_rate_mag_per_d", "{:+.3f}"),
+            ("decay_rate", "decay_rate_mag_per_d", "{:+.3f}"),
+            ("mean_color", "mean_color", "{:+.2f}"),
+            ("time_to_non_detection", "time_to_non_det_d", "{:.2f}"),
+            ("deepest_limit_global", "deepest_lim", "{:.2f}"),
+            ("mag_rms_global", "mag_rms", "{:.2f}"),
+        ):
+            val = ps.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                ps_parts.append(f"{label}={fmt.format(float(val))}")
+        if ps_parts:
+            lines.append("PhotStats: " + ", ".join(ps_parts))
+
+    return "\n".join(lines)
 
 
-def summarize_annotations(annotations: list[Any] | None, max_items: int = 8) -> str:
-    """Format broker and filter auto-annotations into a compact context string."""
+PRIORITY_ANNOTATION_PREFIXES = (
+    "sb_",
+    "fleet_",
+    "oracle_",
+    "flare_",
+    "cross-match",
+    "sgscore",
+)
+PRIORITY_ANNOTATION_KEYS = {
+    "drb",
+    "rb",
+    "real_bogus",
+    "sn-ia",
+    "sn-ii",
+    "sn-ib/c",
+    "slsn",
+    "tde",
+    "cv",
+    "agn",
+    "varstar",
+    "transient",
+    "persistent",
+    "kn",
+    "kilonova",
+}
+
+
+def summarize_annotations(annotations: list[Any] | None, max_items: int = 12) -> str:
+    """Format broker, classifier, and cross-match annotations prioritizing astrophysical clues."""
     if not annotations:
         return "No broker/filter auto-annotations."
 
@@ -556,21 +764,225 @@ def summarize_annotations(annotations: list[Any] | None, max_items: int = 8) -> 
     for ann in annotations[:max_items]:
         origin = str(_get_field(ann, "origin") or "unknown")
         data = _get_field(ann, "data")
-        if isinstance(data, dict) and data:
-            compact_pairs: list[str] = []
-            for k, v in list(data.items())[:6]:
-                if isinstance(v, float):
-                    compact_pairs.append(f"{k}={v:.3g}")
-                elif isinstance(v, (str, int, bool)):
-                    compact_pairs.append(f"{k}={v}")
-            summary_kv = (
-                ", ".join(compact_pairs) if compact_pairs else json.dumps(data)[:120]
-            )
-            lines.append(f"- {origin}: {summary_kv}")
-        else:
+        if not isinstance(data, dict) or not data:
             lines.append(f"- {origin}")
+            continue
+
+        # Filter out noisy numeric-only keys (e.g., raw circular/alert IDs)
+        filtered_items = [
+            (str(k), v)
+            for k, v in data.items()
+            if not str(k).isdigit() and v is not None
+        ]
+        if not filtered_items:
+            lines.append(f"- {origin} ({len(data)} numeric entries)")
+            continue
+
+        # Separate probability-like class scores from general metadata
+        prob_items: list[tuple[str, float]] = []
+        meta_items: list[tuple[str, Any]] = []
+        for k, v in filtered_items:
+            kl = k.lower()
+            is_prob_key = (
+                kl.startswith(("fleet_p_", "oracle_p_", "flare_p_"))
+                or kl in {"sn-ia", "sn-ii", "sn-ib/c", "slsn", "tde", "cv", "agn", "varstar", "transient", "persistent"}
+            )
+            if is_prob_key and isinstance(v, (int, float)) and not isinstance(v, bool):
+                prob_items.append((k, float(v)))
+            else:
+                meta_items.append((k, v))
+
+        # Rank metadata keys by astrophysical priority
+        def _meta_priority(item: tuple[str, Any]) -> tuple[int, str]:
+            kl = item[0].lower()
+            if kl in PRIORITY_ANNOTATION_KEYS or kl.startswith(PRIORITY_ANNOTATION_PREFIXES):
+                return (0, kl)
+            if "tonight_good_count" in kl or "cross" in kl or "class" in kl:
+                return (1, kl)
+            return (2, kl)
+
+        meta_items.sort(key=_meta_priority)
+        prob_items.sort(key=lambda x: x[1], reverse=True)
+
+        compact_pairs: list[str] = []
+        for k, v in meta_items[:6]:
+            if isinstance(v, float):
+                compact_pairs.append(f"{k}={v:.3g}")
+            elif isinstance(v, (str, int, bool)):
+                compact_pairs.append(f"{k}={v}")
+            elif isinstance(v, (list, dict)):
+                compact_pairs.append(f"{k}={json.dumps(v)[:60]}")
+
+        for k, v in prob_items[:4]:
+            compact_pairs.append(f"{k}={v:.3f}")
+
+        summary_kv = (
+            ", ".join(compact_pairs) if compact_pairs else json.dumps(data)[:140]
+        )
+        lines.append(f"- {origin}: {summary_kv}")
 
     return "\n".join(lines)
+
+
+def summarize_astrophysical_context(
+    *,
+    ra: float | None = None,
+    dec: float | None = None,
+    gal_lon: float | None = None,
+    gal_lat: float | None = None,
+    ebv: float | None = None,
+    drb: float | None = None,
+    redshift: float | None = None,
+    redshift_error: float | None = None,
+    redshift_origin: str | None = None,
+    dm: float | None = None,
+    luminosity_distance: float | None = None,
+    tns_name: str | None = None,
+    mpc_name: str | None = None,
+    host: dict[str, Any] | None = None,
+    passed_filters: list[Any] | None = None,
+    classifications: list[Any] | None = None,
+    spectra: list[Any] | None = None,
+) -> str:
+    """Format non-photometric astrophysical metadata for kilonova triage."""
+    lines: list[str] = []
+
+    # 1. Sky position & Galactic latitude
+    pos_parts: list[str] = []
+    if ra is not None and dec is not None:
+        pos_parts.append(f"RA={float(ra):.5f}, Dec={float(dec):.5f}")
+    if gal_lat is not None:
+        b_val = float(gal_lat)
+        plane_flag = " [LOW GALACTIC LATITUDE: high Galactic star/CV contamination risk]" if abs(b_val) < 15.0 else ""
+        lon_part = f", l={float(gal_lon):.2f} deg" if gal_lon is not None else ""
+        pos_parts.append(f"Galactic b={b_val:+.2f} deg{lon_part}{plane_flag}")
+    if ebv is not None:
+        pos_parts.append(f"E(B-V)={float(ebv):.3f}")
+    if pos_parts:
+        lines.append("Sky & Galactic context: " + "; ".join(pos_parts))
+
+    # 2. Filters passed (active KN filters vs other filters)
+    filter_names: list[str] = []
+    for f in passed_filters or []:
+        fname = _get_field(f, "name") if not isinstance(f, str) else f
+        if fname:
+            filter_names.append(str(fname))
+    filter_names = list(dict.fromkeys(filter_names))
+    if filter_names:
+        active_kn = [f for f in filter_names if f.lower() in ACTIVE_KN_FILTERS_LOWER]
+        other_filters = [f for f in filter_names if f.lower() not in ACTIVE_KN_FILTERS_LOWER]
+        kn_str = ", ".join(active_kn) if active_kn else "none"
+        other_str = ", ".join(other_filters) if other_filters else "none"
+        lines.append(
+            f"Passed filters: active_KN=[{kn_str}] | other_filters=[{other_str}]"
+        )
+    else:
+        lines.append("Passed filters: none recorded.")
+
+    # 3. Host galaxy, redshift, and distance
+    host_parts: list[str] = []
+    if redshift is not None:
+        z_str = f"z={float(redshift):.5f}"
+        if redshift_error is not None:
+            z_str += f"±{float(redshift_error):.5f}"
+        if redshift_origin:
+            z_str += f" ({redshift_origin})"
+        host_parts.append(z_str)
+    if luminosity_distance is not None:
+        host_parts.append(f"d_L={float(luminosity_distance):.1f} Mpc")
+    if dm is not None:
+        host_parts.append(f"DM={float(dm):.2f}")
+    if isinstance(host, dict) and any(v is not None for v in host.values()):
+        h_bits = []
+        if host.get("name"):
+            h_bits.append(f"name={host['name']}")
+        if host.get("redshift") is not None:
+            h_bits.append(f"host_z={float(host['redshift']):.5f}")
+        if host.get("distmpc") is not None:
+            h_bits.append(f"host_d={float(host['distmpc']):.1f} Mpc")
+        if host.get("offset_arcsec") is not None:
+            h_bits.append(f"offset={float(host['offset_arcsec']):.2f} arcsec")
+        if host.get("distance_kpc") is not None:
+            h_bits.append(f"sep={float(host['distance_kpc']):.2f} kpc")
+        if h_bits:
+            host_parts.append("host(" + ", ".join(h_bits) + ")")
+    lines.append(
+        "Host & Redshift: " + ("; ".join(host_parts) if host_parts else "none recorded")
+    )
+
+    # 4. Existing classifications & spectra
+    if classifications:
+        cl_items: list[str] = []
+        for cl in classifications[:8]:
+            cname = _get_field(cl, "classification")
+            prob = _get_field(cl, "probability")
+            is_ml = _get_field(cl, "ml")
+            if cname:
+                tag = "ML" if is_ml else "human"
+                p_str = f" p={float(prob):.2f}" if isinstance(prob, (int, float)) else ""
+                cl_items.append(f"{cname} ({tag}{p_str})")
+        lines.append("Existing classifications: " + (", ".join(cl_items) if cl_items else "none"))
+    else:
+        lines.append("Existing classifications: none.")
+
+    if spectra:
+        sp_items = []
+        for sp in spectra[:5]:
+            inst = _get_field(sp, "instrument_name") or _get_field(sp, "origin") or "unknown"
+            obs = str(_get_field(sp, "observed_at") or "")[:10]
+            sp_items.append(f"{inst} ({obs})" if obs else str(inst))
+        lines.append(f"Spectra ({len(spectra)}): " + ", ".join(sp_items))
+    else:
+        lines.append("Spectra: none.")
+
+    # 5. External cross-IDs & DRB
+    ext_parts = [f"drb={float(drb):.4f}" if drb is not None else "drb=unavailable"]
+    if tns_name:
+        ext_parts.append(f"TNS={tns_name}")
+    if mpc_name:
+        ext_parts.append(f"MPC_ASTEROID={mpc_name} [KNOWN SOLAR SYSTEM OBJECT]")
+    lines.append("External IDs & Broker: " + "; ".join(ext_parts))
+
+    return "\n".join(lines)
+
+
+ALLOWED_TAGS = ("Icare", "keepaneye", "notIcare")
+TAG_CANONICAL_MAP = {
+    "icare": "Icare",
+    "keepaneye": "keepaneye",
+    "keep_an_eye": "keepaneye",
+    "keep an eye": "keepaneye",
+    "noticare": "notIcare",
+    "not_icare": "notIcare",
+    "not icare": "notIcare",
+}
+ALLOWED_PHENOMENA = (
+    "Kilonova candidate",
+    "Fast transient (uncertain)",
+    "Supernova",
+    "CV / Galactic Star",
+    "AGN / Nuclear",
+    "Asteroid / Solar System",
+    "Bogus / Artifact",
+)
+PHENOMENON_CANONICAL_MAP = {p.lower(): p for p in ALLOWED_PHENOMENA}
+ALLOWED_CONFIDENCE = ("high", "medium", "low")
+TAG_TO_ACTION = {
+    "Icare": "save",
+    "keepaneye": "review",
+    "notIcare": "reject",
+}
+TAG_CONFIDENCE_KN_SCORE = {
+    ("Icare", "high"): 0.95,
+    ("Icare", "medium"): 0.85,
+    ("Icare", "low"): 0.75,
+    ("keepaneye", "high"): 0.60,
+    ("keepaneye", "medium"): 0.50,
+    ("keepaneye", "low"): 0.45,
+    ("notIcare", "low"): 0.25,
+    ("notIcare", "medium"): 0.15,
+    ("notIcare", "high"): 0.05,
+}
 
 
 def build_scanning_messages(
@@ -582,34 +994,56 @@ def build_scanning_messages(
     drb: float | None,
     ra: float | None = None,
     dec: float | None = None,
+    context_summary: str = "",
     use_triptych: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build an OpenAI-compatible multimodal chat payload for candidate vetting."""
+    """Build an OpenAI-compatible multimodal chat payload for GRAMMA kilonova triage."""
     system_prompt = (
-        "You are an expert time-domain astronomy assistant vetting transient alert cutouts: "
-        "NEW (science image), REF (historical reference), and SUB (difference image = NEW - REF).\n"
-        "Compare the exact center of NEW, REF, and SUB alongside the light curve summary:\n"
-        "- clean_point_source = true: a compact, roughly circular bright source appears at the center of "
-        "NEW and SUB (absent or much fainter in REF), consistent with a real astrophysical transient.\n"
-        "- clean_point_source = false: the center of SUB shows pure background noise with no central source, "
-        "a strong dark-bright dipole from a misaligned/saturated star, or a sharp single-pixel/linear artifact.\n"
-        "- defects: list ONLY prominent artifacts affecting the central candidate from "
-        '["hot_pixel", "saturation", "cosmic_ray", "bad_subtraction", "misalignment"], or [] if clean.\n'
-        "Respond ONLY with a valid JSON object matching this exact schema:\n"
+        "You are an expert time-domain astrophysicist performing kilonova (KN) candidate triage "
+        "for the GRAMMA scanning group on SkyPortal/Fritz.\n"
+        "DECISION HIERARCHY (CRITICAL):\n"
+        "1. PRIMARY EVIDENCE: Photometry (light-curve span, rise/fade rates in mag/day, multi-band color "
+        "evolution, pre-detection non-detection upper limits, peak absolute magnitude) AND astrophysical "
+        "context (active KN filters vs other filters, Galactic latitude |b|, host galaxy & redshift, "
+        "existing human/ML classifications, broker/classifier annotations like ORACLE/FLARE/FLEET, "
+        "AGN/NED cross-matches, and JPL-sbident/MPC Solar System matches).\n"
+        "2. SECONDARY EVIDENCE: Cutout images [NEW | REF | SUB]. Use cutouts ONLY to verify whether "
+        "the central detection is a real point source vs an obvious subtraction/instrumental artifact "
+        "and to note host galaxy / persistent stellar counterpart context. NEVER tag a clear Supernova, "
+        "CV/Galactic star, AGN, or Asteroid as 'Icare' simply because its cutouts look clean.\n\n"
+        "TAGGING RULES (choose exactly one 'recommended_tag'):\n"
+        "- \"Icare\" (High-priority KN candidate): Real extragalactic fast transient with strong positive "
+        "KN signatures — rapid evolution (fast fade >= ~0.3 mag/d, especially in bluer bands g/r, and/or "
+        "rapid reddening), tight pre-detection upper limits, extragalactic context (|b| > 15 deg or "
+        "plausible host with KN-like peak M ~ -14 to -17.5), active KN filter(s), and NO disqualifying "
+        "SN/CV/AGN/asteroid evidence.\n"
+        "- \"keepaneye\" (Ambiguous / Too young): Real transient with sparse or very young photometry "
+        "(e.g., 1-3 detections or < ~3 days span, fade/color not yet constrained) and no strong "
+        "disqualifying contaminant evidence, worth monitoring on the next night.\n"
+        "- \"notIcare\" (Clear non-kilonova): Any candidate clearly explained by a contaminant or artifact:\n"
+        "    * Supernova: slow evolution (fade < ~0.15 mag/d, long span > ~15 d), bright M_peak <= -18.5, "
+        "or confident human/ML SN classification (ORACLE/FLARE/FLEET/oracle_omni).\n"
+        "    * CV / Galactic Star: low Galactic latitude (|b| < 15 deg) with stellar/blue/flat/erratic "
+        "behavior, persistent star in REF, or CV/Varstar classifier.\n"
+        "    * AGN / Nuclear: nuclear persistent/erratic source, Cross-match_AGN, or strong AGN score.\n"
+        "    * Asteroid / Solar System: MPC_ASTEROID or close JPL-sbident match (sb_offset_arcsec < 5\"), "
+        "or single-night moving object.\n"
+        "    * Bogus / Artifact: prominent dipole, hot pixel, cosmic ray, or empty noise in SUB.\n\n"
+        "Respond ONLY with a valid JSON object matching this exact schema (no markdown outside JSON):\n"
         "{\n"
+        '  "recommended_tag": "Icare" | "keepaneye" | "notIcare",\n'
+        '  "likely_phenomenon": "Kilonova candidate" | "Fast transient (uncertain)" | "Supernova" | '
+        '"CV / Galactic Star" | "AGN / Nuclear" | "Asteroid / Solar System" | "Bogus / Artifact",\n'
+        '  "confidence": "high" | "medium" | "low",\n'
         '  "clean_point_source": boolean,\n'
-        '  "defects": array of strings,\n'
-        '  "justification": string (1-2 concise technical sentences)\n'
+        '  "defects": array of strings from ["hot_pixel", "saturation", "cosmic_ray", "bad_subtraction", "misalignment"],\n'
+        '  "key_evidence": array of 2-4 concise bullet strings (start with photometry/rates/color, then context/classifiers, then cutouts),\n'
+        '  "justification": string (2-3 concise astrophysical sentences explaining why this tag and phenomenon were chosen),\n'
+        '  "scanner_comment": string (one compact line ready to paste in Fritz, e.g. "[notIcare | Supernova] 75d slow fade (+0.04 mag/d), M_peak=-19.1, SN Ia.")\n'
         "}\n"
-        "Do not output a numerical score or markdown commentary outside the JSON object."
+        "Do not output any numerical score outside the JSON object."
     )
 
-    coords_str = (
-        f"RA={ra:.5f}, Dec={dec:.5f}"
-        if (ra is not None and dec is not None)
-        else "unknown"
-    )
-    drb_str = f"{drb:.4f}" if drb is not None else "unavailable"
     available_order = [t for t in REQUIRED_THUMBNAIL_TYPES if t in encoded_images]
     missing_order = [t for t in REQUIRED_THUMBNAIL_TYPES if t not in encoded_images]
 
@@ -620,19 +1054,31 @@ def build_scanning_messages(
             else ""
         )
         cutout_instruction = (
-            "Attached cutout image: single horizontal triptych [NEW | REF | SUB] "
-            f"from left to right.{missing_note}"
+            "Attached cutout image (SECONDARY CHECK ONLY): single horizontal triptych "
+            f"[NEW | REF | SUB] from left to right.{missing_note}"
         )
     else:
-        cutout_instruction = f"Attached cutouts in order: {', '.join(available_order)}."
+        cutout_instruction = (
+            f"Attached cutouts (SECONDARY CHECK ONLY) in order: {', '.join(available_order)}."
+        )
+
+    if context_summary:
+        ctx_block = context_summary
+    else:
+        coords_str = (
+            f"RA={ra:.5f}, Dec={dec:.5f}"
+            if (ra is not None and dec is not None)
+            else "unknown"
+        )
+        drb_str = f"{drb:.4f}" if drb is not None else "unavailable"
+        ctx_block = f"Coordinates: {coords_str}\nBroker real-bogus score (drb): {drb_str}"
 
     user_text = (
-        f"Candidate ID: {obj_id}\n"
-        f"Coordinates: {coords_str}\n"
-        f"Broker real-bogus score (drb): {drb_str}\n"
-        f"Light curve summary: {photometry_summary}\n"
-        f"Auto-annotations:\n{annotations_summary}\n\n"
-        f"{cutout_instruction}"
+        f"Candidate ID: {obj_id}\n\n"
+        f"=== PHOTOMETRY & LIGHT CURVE (PRIMARY EVIDENCE) ===\n{photometry_summary}\n\n"
+        f"=== ASTROPHYSICAL CONTEXT & FILTERS (PRIMARY EVIDENCE) ===\n{ctx_block}\n\n"
+        f"=== BROKER / CLASSIFIER ANNOTATIONS (PRIMARY EVIDENCE) ===\n{annotations_summary}\n\n"
+        f"=== CUTOUTS (SECONDARY CHECK) ===\n{cutout_instruction}"
     )
 
     user_content: list[dict[str, Any]] = [{"type": "text", "text": user_text}]
@@ -700,12 +1146,14 @@ def call_multimodal_model(
     if target_key:
         headers["Authorization"] = f"Bearer {target_key}"
 
-    payload = {
+    payload: dict[str, Any] = {
         "model": target_model,
         "messages": messages,
         "temperature": llm_config.temperature,
         "max_tokens": llm_config.max_tokens,
     }
+    if not llm_config.thinking:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
 
     response = requests.post(
         endpoint, headers=headers, json=payload, timeout=llm_config.timeout
@@ -721,19 +1169,25 @@ def call_multimodal_model(
         content = "".join(
             part.get("text", "") for part in content if isinstance(part, dict)
         )
+    finish_reason = choices[0].get("finish_reason")
+    reasoning_len = len(message.get("reasoning_content") or message.get("reasoning") or "")
     if not isinstance(content, str) or not content.strip():
-        finish_reason = choices[0].get("finish_reason")
-        reasoning_len = len(message.get("reasoning_content") or message.get("reasoning") or "")
         raise ValueError(
             f"Empty message content returned by VLM endpoint {endpoint} "
             f"(finish_reason={finish_reason}, reasoning_len={reasoning_len}, "
             f"max_tokens={llm_config.max_tokens})"
         )
+    if finish_reason == "length" and not content.strip().rstrip("`").strip().endswith("}"):
+        raise ValueError(
+            f"Truncated response from VLM endpoint {endpoint} "
+            f"(finish_reason=length, content_len={len(content)}, "
+            f"reasoning_len={reasoning_len}, max_tokens={llm_config.max_tokens})"
+        )
     return content
 
 
 def parse_model_response(raw_text: str) -> dict[str, Any]:
-    """Parse and validate the model's JSON observations, ignoring any model-generated score."""
+    """Parse and validate the model's JSON kilonova triage and cutout observations."""
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise ValueError("Model returned an empty response.")
 
@@ -772,6 +1226,46 @@ def parse_model_response(raw_text: str) -> dict[str, Any]:
         ):
             filtered_defects.append(item)
 
+    raw_tag = parsed.get("recommended_tag")
+    recommended_tag: str | None = None
+    if isinstance(raw_tag, str) and raw_tag.strip():
+        recommended_tag = TAG_CANONICAL_MAP.get(raw_tag.strip().lower())
+
+    raw_phenom = parsed.get("likely_phenomenon")
+    likely_phenomenon: str | None = None
+    if isinstance(raw_phenom, str) and raw_phenom.strip():
+        low_p = raw_phenom.strip().lower()
+        likely_phenomenon = PHENOMENON_CANONICAL_MAP.get(low_p)
+        if likely_phenomenon is None:
+            # Fuzzy fallback for minor model wording variations
+            if "kilonova" in low_p or low_p == "kn":
+                likely_phenomenon = "Kilonova candidate"
+            elif "fast" in low_p or "uncertain" in low_p:
+                likely_phenomenon = "Fast transient (uncertain)"
+            elif "supernova" in low_p or "sn" in low_p:
+                likely_phenomenon = "Supernova"
+            elif "cv" in low_p or "star" in low_p or "galactic" in low_p:
+                likely_phenomenon = "CV / Galactic Star"
+            elif "agn" in low_p or "nuclear" in low_p or "qso" in low_p:
+                likely_phenomenon = "AGN / Nuclear"
+            elif "asteroid" in low_p or "solar" in low_p or "minor planet" in low_p:
+                likely_phenomenon = "Asteroid / Solar System"
+            elif "bogus" in low_p or "artifact" in low_p:
+                likely_phenomenon = "Bogus / Artifact"
+
+    raw_conf = parsed.get("confidence")
+    confidence = "medium"
+    if isinstance(raw_conf, str) and raw_conf.strip().lower() in ALLOWED_CONFIDENCE:
+        confidence = raw_conf.strip().lower()
+
+    raw_evidence = parsed.get("key_evidence")
+    key_evidence: list[str] = []
+    if isinstance(raw_evidence, list):
+        for entry in raw_evidence[:5]:
+            s = str(entry).strip()
+            if s:
+                key_evidence.append(s)
+
     justification = str(parsed.get("justification") or "").strip()
     if not justification:
         justification = (
@@ -780,10 +1274,21 @@ def parse_model_response(raw_text: str) -> dict[str, Any]:
             else "Potential instrumental or subtraction artifact detected."
         )
 
+    scanner_comment = str(parsed.get("scanner_comment") or "").strip()
+    if not scanner_comment and recommended_tag:
+        phen_label = likely_phenomenon or "Unclassified"
+        scanner_comment = f"[{recommended_tag} | {phen_label}] {justification}"
+
     return {
         "clean_point_source": parsed["clean_point_source"],
         "defects": filtered_defects,
         "justification": justification,
+        "recommended_tag": recommended_tag,
+        "has_explicit_tag": recommended_tag is not None,
+        "likely_phenomenon": likely_phenomenon,
+        "confidence": confidence,
+        "key_evidence": key_evidence,
+        "scanner_comment": scanner_comment,
     }
 
 
@@ -951,15 +1456,114 @@ def compute_scan_score(
     }
 
 
+def compute_galactic_coords(
+    ra: float | None,
+    dec: float | None,
+) -> tuple[float | None, float | None]:
+    """Convert J2000 equatorial (ra, dec) in degrees to Galactic (gal_lon, gal_lat)."""
+    if ra is None or dec is None:
+        return None, None
+    try:
+        ra_rad = math.radians(float(ra))
+        dec_rad = math.radians(float(dec))
+    except (TypeError, ValueError):
+        return None, None
+
+    ra_ngp = math.radians(192.85948)
+    dec_ngp = math.radians(27.12825)
+    l_ncp = 122.93192
+
+    sin_b = (
+        math.sin(dec_rad) * math.sin(dec_ngp)
+        + math.cos(dec_rad) * math.cos(dec_ngp) * math.cos(ra_rad - ra_ngp)
+    )
+    sin_b = max(-1.0, min(1.0, sin_b))
+    gal_lat = math.degrees(math.asin(sin_b))
+
+    y = math.cos(dec_rad) * math.sin(ra_rad - ra_ngp)
+    x = (
+        math.sin(dec_rad) * math.cos(dec_ngp)
+        - math.cos(dec_rad) * math.sin(dec_ngp) * math.cos(ra_rad - ra_ngp)
+    )
+    gal_lon = (l_ncp - math.degrees(math.atan2(y, x))) % 360.0
+    return round(gal_lon, 4), round(gal_lat, 4)
+
+
+PHOTSTAT_EXPORT_FIELDS = (
+    "num_obs_global",
+    "num_det_global",
+    "num_det_no_forced_phot_global",
+    "num_obs_per_filter",
+    "num_det_per_filter",
+    "first_detected_mjd",
+    "first_detected_mag",
+    "first_detected_filter",
+    "first_detected_no_forced_phot_mjd",
+    "first_detected_no_forced_phot_mag",
+    "first_detected_no_forced_phot_filter",
+    "last_detected_mjd",
+    "last_detected_mag",
+    "last_detected_filter",
+    "last_detected_no_forced_phot_mjd",
+    "last_detected_no_forced_phot_mag",
+    "last_detected_no_forced_phot_filter",
+    "peak_mjd_global",
+    "peak_mag_global",
+    "peak_mag_per_filter",
+    "peak_mjd_per_filter",
+    "faintest_mag_global",
+    "mean_mag_global",
+    "mag_rms_global",
+    "mean_color",
+    "rise_rate",
+    "decay_rate",
+    "last_non_detection_mjd",
+    "time_to_non_detection",
+    "deepest_limit_global",
+    "deepest_limit_per_filter",
+    "predetection_mjds",
+    "recent_obs_mjd",
+)
+
+
+def serialize_photstats(photstats: list[Any] | None) -> list[dict[str, Any]]:
+    """Extract key astrophysical metrics from SQLAlchemy PhotStat rows or dicts."""
+    serialized: list[dict[str, Any]] = []
+    for ps in photstats or []:
+        row: dict[str, Any] = {}
+        for field in PHOTSTAT_EXPORT_FIELDS:
+            val = _get_field(ps, field)
+            if val is not None:
+                row[field] = val
+        if row:
+            serialized.append(row)
+    return serialized
+
+
 def scan_candidate(
     *,
     obj_id: str,
     thumbnails: list[Any] | dict[str, Any] | None,
     photometry: list[Any] | None = None,
+    photstats: list[dict[str, Any]] | None = None,
     annotations: list[Any] | None = None,
+    classifications: list[Any] | None = None,
+    spectra: list[Any] | None = None,
     drb: float | None = None,
     ra: float | None = None,
     dec: float | None = None,
+    gal_lon: float | None = None,
+    gal_lat: float | None = None,
+    ebv: float | None = None,
+    redshift: float | None = None,
+    redshift_error: float | None = None,
+    redshift_origin: str | None = None,
+    dm: float | None = None,
+    luminosity_distance: float | None = None,
+    tns_name: str | None = None,
+    mpc_name: str | None = None,
+    host: dict[str, Any] | None = None,
+    obj_altdata: dict[str, Any] | None = None,
     passed_filters: list[Any] | None = None,
     saved_groups: list[Any] | None = None,
     base_dir: str | Path | None = None,
@@ -970,7 +1574,7 @@ def scan_candidate(
     model_fn: ModelCallable | None = None,
     use_triptych: bool = False,
 ) -> dict[str, Any]:
-    """Run the end-to-end multimodal scanning pipeline on a single candidate."""
+    """Run the end-to-end multimodal kilonova triage pipeline on a single candidate."""
     is_private, privacy_reasons = detect_private_data(
         photometry=photometry,
         annotations=annotations,
@@ -985,13 +1589,35 @@ def scan_candidate(
         skyportal_token=skyportal_token,
     )
 
-    photometry_summary = summarize_photometry(photometry)
+    photometry_summary = summarize_photometry(
+        photometry, photstats=photstats, dm=dm
+    )
     annotations_summary = summarize_annotations(annotations)
+    context_summary = summarize_astrophysical_context(
+        ra=ra,
+        dec=dec,
+        gal_lon=gal_lon,
+        gal_lat=gal_lat,
+        ebv=ebv,
+        drb=drb,
+        redshift=redshift,
+        redshift_error=redshift_error,
+        redshift_origin=redshift_origin,
+        dm=dm,
+        luminosity_distance=luminosity_distance,
+        tns_name=tns_name,
+        mpc_name=mpc_name,
+        host=host,
+        passed_filters=passed_filters,
+        classifications=classifications,
+        spectra=spectra,
+    )
     messages = build_scanning_messages(
         obj_id=obj_id,
         encoded_images=encoded_images,
         photometry_summary=photometry_summary,
         annotations_summary=annotations_summary,
+        context_summary=context_summary,
         drb=drb,
         ra=ra,
         dec=dec,
@@ -1015,18 +1641,54 @@ def scan_candidate(
         policy=policy,
     )
 
+    if observations["has_explicit_tag"]:
+        recommended_tag = observations["recommended_tag"]
+        confidence = observations["confidence"]
+        suggested_action = TAG_TO_ACTION[recommended_tag]
+        final_score = TAG_CONFIDENCE_KN_SCORE.get((recommended_tag, confidence), 0.5)
+        score_source = "kilonova_triage"
+        likely_phenomenon = observations["likely_phenomenon"] or (
+            "Kilonova candidate"
+            if recommended_tag == "Icare"
+            else "Fast transient (uncertain)"
+            if recommended_tag == "keepaneye"
+            else "Bogus / Artifact"
+        )
+    else:
+        # Backwards-compatible fallback when a legacy mock omits kilonova triage fields
+        suggested_action = scoring["suggested_action"]
+        final_score = scoring["score"]
+        score_source = scoring["score_source"]
+        confidence = "medium"
+        recommended_tag = "notIcare" if suggested_action == "reject" else "keepaneye"
+        likely_phenomenon = (
+            "Bogus / Artifact"
+            if not observations["clean_point_source"]
+            else "Fast transient (uncertain)"
+        )
+
+    scanner_comment = observations["scanner_comment"] or (
+        f"[{recommended_tag} | {likely_phenomenon}] {observations['justification']}"
+    )
+
     return {
         "obj_id": obj_id,
-        "score": scoring["score"],
+        "recommended_tag": recommended_tag,
+        "likely_phenomenon": likely_phenomenon,
+        "confidence": confidence,
+        "key_evidence": observations["key_evidence"],
+        "scanner_comment": scanner_comment,
+        "score": final_score,
+        "image_score": scoring["score"],
         "drb": drb,
         "drb_available": scoring["drb_available"],
         "annotation_score": scoring["annotation_score"],
-        "score_source": scoring["score_source"],
+        "score_source": score_source,
         "image_quality": scoring["image_quality"],
         "clean_point_source": observations["clean_point_source"],
         "defects": observations["defects"],
         "justification": observations["justification"],
-        "suggested_action": scoring["suggested_action"],
+        "suggested_action": suggested_action,
         "missing_images": missing_images,
         "is_private": is_private,
         "privacy_reasons": privacy_reasons,
@@ -1052,10 +1714,25 @@ def scan(
             obj_id=inputs["obj_id"],
             thumbnails=inputs.get("thumbnails"),
             photometry=inputs.get("photometry"),
+            photstats=inputs.get("photstats"),
             annotations=inputs.get("annotations"),
+            classifications=inputs.get("classifications"),
+            spectra=inputs.get("spectra"),
             drb=inputs.get("drb"),
             ra=inputs.get("ra"),
             dec=inputs.get("dec"),
+            gal_lon=inputs.get("gal_lon"),
+            gal_lat=inputs.get("gal_lat"),
+            ebv=inputs.get("ebv"),
+            redshift=inputs.get("redshift"),
+            redshift_error=inputs.get("redshift_error"),
+            redshift_origin=inputs.get("redshift_origin"),
+            dm=inputs.get("dm"),
+            luminosity_distance=inputs.get("luminosity_distance"),
+            tns_name=inputs.get("tns_name"),
+            mpc_name=inputs.get("mpc_name"),
+            host=inputs.get("host"),
+            obj_altdata=inputs.get("obj_altdata"),
             passed_filters=inputs.get("passed_filters"),
             saved_groups=inputs.get("saved_groups"),
             **kwargs,
@@ -1071,22 +1748,30 @@ async def load_candidate_inputs(
     obj_id: str,
     user_or_token: Any,
 ) -> dict[str, Any] | None:
-    """Asynchronously load an Obj's thumbnails, photometry, annotations, and ACL-safe metadata."""
+    """Asynchronously load an Obj's full astrophysical context (photometry, photstats,
+    classifications, spectra, host/redshift, galactic coords, annotations, filters, thumbnails).
+    """
     from sqlalchemy.orm import selectinload
 
     from skyportal.models import (
         Annotation,
         Candidate,
+        Classification,
         Filter,
         Group,
         Obj,
         Photometry,
         Source,
+        Spectrum,
         Thumbnail,
     )
 
     obj = (
-        await session.scalars(Obj.select(user_or_token).where(Obj.id == obj_id))
+        await session.scalars(
+            Obj.select(user_or_token)
+            .options(selectinload(Obj.photstats), selectinload(Obj.host))
+            .where(Obj.id == obj_id)
+        )
     ).first()
     if obj is None:
         return None
@@ -1095,7 +1780,7 @@ async def load_candidate_inputs(
         await session.scalars(
             Thumbnail.select(user_or_token).where(
                 Thumbnail.obj_id == obj_id,
-                Thumbnail.type.in_(REQUIRED_THUMBNAIL_TYPES),
+                Thumbnail.type.in_(ALL_SCAN_THUMBNAIL_TYPES),
             )
         )
     ).all()
@@ -1120,6 +1805,53 @@ async def load_candidate_inputs(
         )
     ).all()
 
+    classifications: list[dict[str, Any]] = []
+    try:
+        raw_cls = (
+            await session.scalars(
+                Classification.select(user_or_token).where(
+                    Classification.obj_id == obj_id
+                )
+            )
+        ).all()
+        for cl in raw_cls:
+            created = getattr(cl, "created_at", None)
+            classifications.append(
+                {
+                    "classification": getattr(cl, "classification", None),
+                    "probability": getattr(cl, "probability", None),
+                    "ml": getattr(cl, "ml", None),
+                    "author_name": getattr(cl, "author_name", None),
+                    "created_at": created.isoformat() if hasattr(created, "isoformat") else created,
+                }
+            )
+    except Exception:
+        classifications = []
+
+    spectra: list[dict[str, Any]] = []
+    try:
+        raw_spectra = (
+            await session.scalars(
+                Spectrum.select(user_or_token)
+                .options(selectinload(Spectrum.instrument))
+                .where(Spectrum.obj_id == obj_id)
+            )
+        ).all()
+        for sp in raw_spectra:
+            obs_at = getattr(sp, "observed_at", None)
+            inst = getattr(sp, "instrument", None)
+            spectra.append(
+                {
+                    "observed_at": obs_at.isoformat() if hasattr(obs_at, "isoformat") else obs_at,
+                    "origin": getattr(sp, "origin", None),
+                    "type": getattr(sp, "type", None),
+                    "label": getattr(sp, "label", None),
+                    "instrument_name": getattr(inst, "name", None) if inst is not None else None,
+                }
+            )
+    except Exception:
+        spectra = []
+
     passed_filters: list[str] = []
     try:
         filter_names = (
@@ -1129,7 +1861,7 @@ async def load_candidate_inputs(
                 .where(Candidate.obj_id == obj_id)
             )
         ).all()
-        passed_filters = [str(name) for name in filter_names if name]
+        passed_filters = list(dict.fromkeys(str(name) for name in filter_names if name))
     except Exception:
         passed_filters = []
 
@@ -1142,7 +1874,7 @@ async def load_candidate_inputs(
                 .where(Source.obj_id == obj_id, Source.active.is_(True))
             )
         ).all()
-        saved_groups = [str(name) for name in group_names if name]
+        saved_groups = list(dict.fromkeys(str(name) for name in group_names if name))
     except Exception:
         saved_groups = []
 
@@ -1155,29 +1887,50 @@ async def load_candidate_inputs(
         for thumb in thumbnails
     ]
 
-    serialized_photometry = [
-        {
-            "mjd": getattr(point, "mjd", None),
-            "filter": getattr(point, "filter", None),
-            "mag": getattr(point, "mag", None),
-            "limiting_mag": getattr(point, "limiting_mag", None),
-            "flux": getattr(point, "flux", None),
-            "fluxerr": getattr(point, "fluxerr", None),
-            "zp": getattr(point, "zp", None),
-            "origin": getattr(point, "origin", None),
-            "instrument_name": (
-                point.instrument.name
-                if getattr(point, "instrument", None) is not None
-                else getattr(point, "instrument_name", None)
-            ),
-            "groups": [
-                grp.name
-                for grp in (getattr(point, "groups", None) or [])
-                if getattr(grp, "name", None)
-            ],
-        }
-        for point in photometry
-    ]
+    serialized_photometry = []
+    for point in photometry:
+        mag_val = getattr(point, "mag", None)
+        magerr_val = getattr(point, "e_mag", None)
+        if magerr_val is None:
+            magerr_val = getattr(point, "magerr", None)
+        flux_val = getattr(point, "flux", None)
+        fluxerr_val = getattr(point, "fluxerr", None)
+        zp_val = getattr(point, "zp", None)
+        lim_mag_val = getattr(point, "limiting_mag", None)
+        if lim_mag_val is None and fluxerr_val is not None:
+            try:
+                ferr = float(fluxerr_val)
+                if ferr > 0:
+                    zp_f = float(zp_val) if zp_val is not None else 23.9
+                    lim_mag_val = round(zp_f - 2.5 * math.log10(5.0 * ferr), 3)
+            except (TypeError, ValueError):
+                lim_mag_val = None
+        serialized_photometry.append(
+            {
+                "mjd": getattr(point, "mjd", None),
+                "filter": getattr(point, "filter", None),
+                "mag": mag_val,
+                "magerr": magerr_val,
+                "snr": getattr(point, "snr", None),
+                "limiting_mag": lim_mag_val,
+                "magsys": getattr(point, "magsys", None),
+                "flux": flux_val,
+                "fluxerr": fluxerr_val,
+                "zp": zp_val,
+                "origin": getattr(point, "origin", None),
+                "altdata": getattr(point, "altdata", None),
+                "instrument_name": (
+                    point.instrument.name
+                    if getattr(point, "instrument", None) is not None
+                    else getattr(point, "instrument_name", None)
+                ),
+                "groups": [
+                    grp.name
+                    for grp in (getattr(point, "groups", None) or [])
+                    if getattr(grp, "name", None)
+                ],
+            }
+        )
 
     serialized_annotations = [
         {
@@ -1192,14 +1945,57 @@ async def load_candidate_inputs(
         for ann in annotations
     ]
 
+    ra = getattr(obj, "ra", None)
+    dec = getattr(obj, "dec", None)
+    gal_lon = getattr(obj, "gal_lon", None)
+    gal_lat = getattr(obj, "gal_lat", None)
+    if gal_lon is None or gal_lat is None:
+        calc_lon, calc_lat = compute_galactic_coords(ra, dec)
+        if gal_lon is None:
+            gal_lon = calc_lon
+        if gal_lat is None:
+            gal_lat = calc_lat
+
+    def _safe_prop(target: Any, attr: str) -> Any:
+        try:
+            return getattr(target, attr, None)
+        except Exception:
+            return None
+
+    host_obj = getattr(obj, "host", None)
+    host_info: dict[str, Any] | None = None
+    if host_obj is not None:
+        host_info = {
+            "name": getattr(host_obj, "name", None),
+            "redshift": getattr(host_obj, "redshift", None),
+            "distmpc": getattr(host_obj, "distmpc", None),
+            "offset_arcsec": _safe_prop(obj, "host_offset"),
+            "distance_kpc": _safe_prop(obj, "host_distance"),
+        }
+
     return {
         "obj_id": obj.id,
-        "ra": getattr(obj, "ra", None),
-        "dec": getattr(obj, "dec", None),
+        "ra": ra,
+        "dec": dec,
+        "gal_lon": gal_lon,
+        "gal_lat": gal_lat,
+        "ebv": _safe_prop(obj, "ebv"),
         "drb": getattr(obj, "score", None),
+        "redshift": getattr(obj, "redshift", None),
+        "redshift_error": getattr(obj, "redshift_error", None),
+        "redshift_origin": getattr(obj, "redshift_origin", None),
+        "dm": _safe_prop(obj, "dm"),
+        "luminosity_distance": _safe_prop(obj, "luminosity_distance"),
+        "tns_name": getattr(obj, "tns_name", None),
+        "mpc_name": getattr(obj, "mpc_name", None),
+        "host": host_info,
+        "obj_altdata": getattr(obj, "altdata", None),
+        "photstats": serialize_photstats(getattr(obj, "photstats", None)),
         "thumbnails": serialized_thumbnails,
         "photometry": serialized_photometry,
         "annotations": serialized_annotations,
+        "classifications": classifications,
+        "spectra": spectra,
         "passed_filters": passed_filters,
         "saved_groups": saved_groups,
     }

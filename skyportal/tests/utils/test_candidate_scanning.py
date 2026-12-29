@@ -399,3 +399,126 @@ def test_private_data_allows_trusted_nrp_https_and_blocks_untrusted():
             llm_config=http_nrp_cfg,
             is_private=True,
         )
+
+
+def test_kilonova_triage_photometry_first_and_tags(tmp_path: Path):
+    """Ensure Kilonova triage prioritizes photometry/context and parses tag + phenomenon."""
+    from skyportal.utils.candidate_scanning import (
+        summarize_astrophysical_context,
+        summarize_photometry,
+    )
+
+    thumbs = []
+    for t in ("new", "ref", "sub"):
+        fpath = tmp_path / f"{t}.png"
+        from PIL import Image
+        Image.new("RGB", (64, 64), (120, 120, 120)).save(fpath)
+        thumbs.append({"type": t, "file_uri": str(fpath)})
+
+    photometry = [
+        {"mjd": 60000.0, "filter": "ztfg", "limiting_mag": 20.8},
+        {"mjd": 60001.0, "filter": "ztfg", "mag": 19.2, "magerr": 0.08, "instrument_name": "ZTF"},
+        {"mjd": 60001.1, "filter": "ztfr", "mag": 19.1, "magerr": 0.07, "instrument_name": "ZTF"},
+        {"mjd": 60003.0, "filter": "ztfg", "mag": 20.6, "magerr": 0.12, "instrument_name": "ZTF"},
+        {"mjd": 60003.1, "filter": "ztfr", "mag": 19.8, "magerr": 0.09, "instrument_name": "ZTF"},
+    ]
+    phot_summary = summarize_photometry(
+        photometry,
+        photstats=[{"rise_rate": -0.5, "decay_rate": 0.7, "time_to_non_detection": 1.0}],
+        dm=35.5,
+    )
+    assert "Pre-detection limits:" in phot_summary
+    assert "Color evolution:" in phot_summary
+    assert "est_peak_abs_mag=" in phot_summary
+    assert "PhotStats:" in phot_summary
+
+    ctx_summary = summarize_astrophysical_context(
+        gal_lat=45.0,
+        passed_filters=["KN-PRODUCTION-ZTF", "GCN-GRAMMA-ZTF"],
+        redshift=0.03,
+        dm=35.5,
+    )
+    assert "active_KN=[KN-PRODUCTION-ZTF]" in ctx_summary
+    assert "other_filters=[GCN-GRAMMA-ZTF]" in ctx_summary
+
+    captured_messages = []
+
+    def fake_model(messages):
+        captured_messages.append(messages)
+        return json.dumps(
+            {
+                "recommended_tag": "Icare",
+                "likely_phenomenon": "Kilonova candidate",
+                "confidence": "high",
+                "clean_point_source": True,
+                "defects": [],
+                "key_evidence": [
+                    "Rapid g-band fade (+0.70 mag/d) with rapid g-r reddening.",
+                    "Tight 1.0 d pre-detection upper limit (>20.8 mag) and active KN-PRODUCTION-ZTF filter.",
+                ],
+                "justification": "Fast fading and reddening extragalactic transient consistent with a kilonova.",
+                "scanner_comment": "[Icare | Kilonova candidate] Fast g-band fade +0.7 mag/d, rapid reddening, tight 1d limit.",
+            }
+        )
+
+    res = scan_candidate(
+        obj_id="ZTF26fastkn",
+        thumbnails=thumbs,
+        photometry=photometry,
+        passed_filters=["KN-PRODUCTION-ZTF"],
+        gal_lat=45.0,
+        dm=35.5,
+        model_fn=fake_model,
+        use_triptych=True,
+    )
+    assert res["recommended_tag"] == "Icare"
+    assert res["likely_phenomenon"] == "Kilonova candidate"
+    assert res["confidence"] == "high"
+    assert res["suggested_action"] == "save"
+    assert res["score"] == 0.95
+    assert res["score_source"] == "kilonova_triage"
+    assert len(res["key_evidence"]) == 2
+    assert res["scanner_comment"].startswith("[Icare | Kilonova candidate]")
+    # Ensure photometry & context sections precede cutouts in user message
+    user_txt = captured_messages[0][1]["content"][0]["text"]
+    assert user_txt.index("PHOTOMETRY") < user_txt.index("CUTOUTS")
+
+
+def test_non_thinking_flag_passed_to_vlm(monkeypatch):
+    """Verify enable_thinking=False is sent by default to avoid reasoning token exhaustion."""
+    from skyportal.utils.candidate_scanning import (
+        LLMProviderConfig,
+        call_multimodal_model,
+    )
+
+    captured_payload = {}
+
+    class DummyResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"clean_point_source": true, "defects": []}'},
+                    }
+                ]
+            }
+
+    def fake_post(url, headers=None, json=None, timeout=None):
+        captured_payload.update(json or {})
+        return DummyResp()
+
+    monkeypatch.setattr("skyportal.utils.candidate_scanning.requests.post", fake_post)
+    cfg = LLMProviderConfig(
+        base_url="https://ellm.nrp-nautilus.io/v1",
+        api_key="test-key",
+        model="qwen4-35b-a3b",
+        thinking=False,
+    )
+    call_multimodal_model(
+        [{"role": "user", "content": "hi"}], llm_config=cfg, is_private=True
+    )
+    assert captured_payload.get("chat_template_kwargs") == {"enable_thinking": False}
