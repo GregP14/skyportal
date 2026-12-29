@@ -4,9 +4,20 @@ import uuid
 import pytest
 import sqlalchemy as sa
 
-from skyportal.models import DBSession, SharingServiceSubmission, Spectrum
+from skyportal.model_util import create_token, delete_token
+from skyportal.models import (
+    DBSession,
+    Obj,
+    Role,
+    SharingService,
+    SharingServiceSubmission,
+    Spectrum,
+    User,
+)
 from skyportal.tests import api
-from skyportal.tests.fixtures import InstrumentFactory
+from skyportal.tests.fixtures import InstrumentFactory, UserFactory
+from skyportal.utils.data_access import get_publishable_source_and_photometry
+from skyportal.utils.tns_submission import submit_to_tns
 
 
 @pytest.fixture()
@@ -43,7 +54,7 @@ def test_post_and_delete_sharing_service(
         "owner_group_ids": [private_group_id],
         "tns_bot_name": str(uuid.uuid4()),
         "tns_bot_id": 10,
-        "tns_source_group_id": 200,
+        "tns_reporting_group_id": 200,
         "_tns_altdata": '{"api_key": "test_key"}',
     }
 
@@ -507,7 +518,7 @@ def test_classification_report_names_its_spectrum_and_classification(
             "instrument_ids": [alfosc.id],
             "tns_bot_name": str(uuid.uuid4()),
             "tns_bot_id": 10,
-            "tns_source_group_id": 200,
+            "tns_reporting_group_id": 200,
             "_tns_altdata": {"api_key": "test_key"},
         },
         token=super_admin_token,
@@ -623,7 +634,7 @@ def _post_tns_sharing_service(group_id, instrument_id, token):
             "instrument_ids": [instrument_id],
             "tns_bot_name": str(uuid.uuid4()),
             "tns_bot_id": 10,
-            "tns_source_group_id": 200,
+            "tns_reporting_group_id": 200,
             "_tns_altdata": '{"api_key": "test_key"}',
         },
         token=token,
@@ -680,6 +691,144 @@ def test_submissions_without_a_service_list_across_services(
                 f"sharing_service/{sharing_service_id}",
                 token=super_admin_token,
             )
+
+
+@pytest.fixture()
+def roman_report(
+    public_group, super_admin_token, super_admin_user, upload_data_token, monkeypatch
+):
+    """Build the TNS report on a Roman source holding the given photometry."""
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("nothing may be sent to TNS")
+
+    monkeypatch.setattr("requests.post", no_network)
+    obj_id = "Roman-J173623.87+730118.9"
+    group_id, user_id = public_group.id, super_admin_user.id
+    instrument = InstrumentFactory(name="ROMAN", filters=["f087", "f106", "f184"])
+    instrument_id = instrument.id
+    service_id = _post_tns_sharing_service(group_id, instrument_id, super_admin_token)
+    status, data = api(
+        "POST",
+        "sources",
+        data={
+            "id": obj_id,
+            "ra": 264.099458,
+            "dec": 73.021917,
+            "group_ids": [group_id],
+        },
+        token=upload_data_token,
+    )
+    assert status == 200, data
+
+    def report(photometry, **request):
+        for points in photometry:
+            status, data = api(
+                "POST",
+                "photometry",
+                data={
+                    "obj_id": obj_id,
+                    "instrument_id": instrument_id,
+                    "magsys": "ab",
+                    "group_ids": [group_id],
+                    **points,
+                },
+                token=upload_data_token,
+            )
+            assert status == 200, data
+        session = DBSession()
+        service = session.get(SharingService, service_id)
+        assert service.testing
+        submission = SharingServiceSubmission(
+            sharing_service_id=service_id,
+            obj_id=obj_id,
+            user_id=user_id,
+            publish_to_tns=True,
+            tns_status="processing",
+            **request,
+        )
+        session.add(submission)
+        session.commit()
+        _, phot, stream_ids = get_publishable_source_and_photometry(
+            session,
+            session.get(User, user_id),
+            service_id,
+            obj_id,
+            None,
+            None,
+            {},
+            False,
+        )
+        submit_to_tns(
+            submission, service, phot, {}, stream_ids, "A. Person", "", None, session
+        )
+        payload = submission.tns_payload
+        return submission.tns_status, payload and json.loads(payload)["at_report"]["0"]
+
+    yield report
+
+    api("DELETE", f"sharing_service/{service_id}", token=super_admin_token)
+    DBSession().execute(sa.delete(Obj).where(Obj.id == obj_id))
+    DBSession().commit()
+    InstrumentFactory.teardown(instrument)
+
+
+# Changes in flux (uJy) since earlier images: a dip, noise, a rise, a faint point.
+ROMAN_CHANGES = {
+    "mjd": [61316.97, 61330.64, 61342.62, 61350.21, 61380.85, 61396.69],
+    "filter": ["f184", "f106", "f184", "f184", "f087", "f184"],
+    "flux": [-0.25, 0.10, 0.4786, 0.9872, 2.0094, 0.03],
+    "fluxerr": [0.025, 0.08, 0.0487, 0.0595, 0.0408, 0.03],
+    "zp": 23.9,
+}
+
+
+def test_roman_source_reports_to_tns(roman_report):
+    """A Roman report carries TNS's own ids, and the last limit before the rise."""
+    limits = {
+        "mjd": [61320.1, 61327.3],
+        "filter": ["f106", "f106"],
+        "mag": [None, None],
+        "magerr": [None, None],
+        "limiting_mag": [26.1, 25.6],
+    }
+    status, report = roman_report([limits, ROMAN_CHANGES])
+    assert status == "Testing mode, not submitted"
+    assert report["internal_name"] == "Roman-J173623.87+730118.9"
+    assert report["discovery_data_source_id"] == 228
+    assert report["discovery_datetime"].startswith("2026-10-29 14:5")
+
+    first, last = report["photometry"]["photometry_group"].values()
+    assert first["obsdate"] == pytest.approx(2461343.12, abs=1e-4)
+    assert first["flux"] == pytest.approx(24.7, abs=1e-3)
+    assert (first["instrument_value"], first["filter_value"]) == (312, 185)
+    assert last["obsdate"] == pytest.approx(2461381.35, abs=1e-4)
+    assert last["flux"] == pytest.approx(23.142, abs=1e-3)
+    assert (last["instrument_value"], last["filter_value"]) == (312, 181)
+
+    limit = report["non_detection"]
+    assert limit["obsdate"] == pytest.approx(2461327.8, abs=1e-4)
+    assert limit["limiting_flux"] == pytest.approx(25.6)
+    assert (limit["instrument_value"], limit["filter_value"]) == (312, 182)
+
+
+def test_roman_changes_alone_need_an_archival_report(roman_report):
+    """Measured fluxes below five sigma, negative ones included, are not limits."""
+    status, report = roman_report([ROMAN_CHANGES])
+    assert "at least one non-detection" in status
+    assert report is None
+
+    status, report = roman_report(
+        [], archival=True, archival_comment="No change in earlier Roman images"
+    )
+    assert status == "Testing mode, not submitted"
+    assert report["non_detection"] == {
+        "archiveid": "0",
+        "archival_remarks": "No change in earlier Roman images",
+    }
+    first, last = report["photometry"]["photometry_group"].values()
+    assert first["obsdate"] == pytest.approx(2461343.12, abs=1e-4)
+    assert last["obsdate"] == pytest.approx(2461381.35, abs=1e-4)
 
 
 def _update_spectra(obj_id, data, token):
@@ -997,6 +1146,54 @@ def test_a_child_class_repoints_the_pending_tns_classification_report(
     assert submission["tns_report_classification_id"] == child_id
 
 
+def test_a_manual_tns_report_replaces_one_waiting_for_its_delay(
+    tns_classification_service,
+    public_source,
+    public_group,
+    public_taxonomy,
+    classification_token,
+    super_admin_token,
+):
+    status, _ = api(
+        "PUT",
+        f"sharing_service/{tns_classification_service}/group/{public_group.id}",
+        data={"auto_share_classifications_delay_hours": 48},
+        token=super_admin_token,
+    )
+    assert status == 200
+    _update_obj(public_source.id, {"tns_name": "2026abc"}, super_admin_token)
+    _classify(
+        public_source.id, public_taxonomy.id, public_group.id, classification_token
+    )
+    (automatic,) = _submissions(tns_classification_service, super_admin_token)
+    assert automatic["tns_status"] == "pending"
+
+    request_data = {
+        "sharing_service_id": tns_classification_service,
+        "obj_id": public_source.id,
+        "publish_to_tns": True,
+        "tns_report_type": "classification_report",
+        "publishers": "test publisher string",
+        "archival": False,
+    }
+    status, data = api(
+        "POST", "sharing_service/submission", data=request_data, token=super_admin_token
+    )
+    assert status == 200, data
+
+    manual, replaced = _submissions(tns_classification_service, super_admin_token)
+    assert manual["auto_submission"] is False
+    assert manual["tns_status"] == "pending"
+    assert replaced["id"] == automatic["id"]
+    assert replaced["tns_status"] == "Error: replaced by a manual submission"
+
+    status, data = api(
+        "POST", "sharing_service/submission", data=request_data, token=super_admin_token
+    )
+    assert status == 400
+    assert "already exists and is: pending" in data["message"]
+
+
 def test_a_reclassification_after_a_sent_tns_report_files_another(
     tns_classification_service,
     public_source,
@@ -1037,3 +1234,78 @@ def test_a_reclassification_after_a_sent_tns_report_files_another(
     submissions = _submissions(tns_classification_service, super_admin_token)
     (new,) = [s for s in submissions if s["tns_status"] == "pending"]
     assert new["tns_report_classification_id"] == ia_id
+
+
+@pytest.mark.parametrize(
+    "person_class, reports_person", [("Ia", True), ("Supernova", False)]
+)
+def test_a_bot_reports_the_classification_of_a_person_it_agrees_with(
+    person_class,
+    reports_person,
+    tns_classification_service,
+    public_source,
+    public_group,
+    public_taxonomy,
+    classification_token,
+    super_admin_token,
+    user,
+):
+    bot = UserFactory(
+        groups=[public_group],
+        roles=[DBSession().scalar(sa.select(Role).where(Role.id == "Full user"))],
+        affiliations=["CIT"],
+        is_bot=True,
+    )
+    bot_id = bot.id
+    bot_token = create_token(ACLs=["Classify"], user_id=bot_id, name=str(uuid.uuid4()))
+    try:
+        group_url = (
+            f"sharing_service/{tns_classification_service}/group/{public_group.id}"
+        )
+        status, data = api(
+            "PUT",
+            group_url,
+            data={"auto_sharing_allow_bots": True},
+            token=super_admin_token,
+        )
+        assert status == 200, data
+        status, data = api(
+            "POST",
+            f"{group_url}/auto_publisher",
+            data={"user_ids": [bot_id]},
+            token=super_admin_token,
+        )
+        assert status == 200, data
+        _update_obj(public_source.id, {"tns_name": "2026abc"}, super_admin_token)
+
+        _update_spectra(
+            public_source.id, {"auto_report_to_tns": False}, super_admin_token
+        )
+        person_id = _classify(
+            public_source.id,
+            public_taxonomy.id,
+            public_group.id,
+            classification_token,
+            classification=person_class,
+        )
+        assert _submissions(tns_classification_service, super_admin_token) == []
+        _update_spectra(
+            public_source.id, {"auto_report_to_tns": True}, super_admin_token
+        )
+        classification_id = _classify(
+            public_source.id, public_taxonomy.id, public_group.id, bot_token
+        )
+
+        (submission,) = _submissions(tns_classification_service, super_admin_token)
+        assert submission["user_id"] == (user.id if reports_person else bot_id)
+        assert submission["tns_report_classification_id"] == (
+            person_id if reports_person else classification_id
+        )
+    finally:
+        api(
+            "DELETE",
+            f"sharing_service/{tns_classification_service}",
+            token=super_admin_token,
+        )
+        delete_token(bot_token)
+        UserFactory.teardown(bot_id)

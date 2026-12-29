@@ -16,10 +16,11 @@ from baselayer.app.env import load_env
 from baselayer.log import make_log
 
 from ..models import Instrument
+from .cache import Cache, cache_folder
 from .calculations import great_circle_distance
 from .parse import is_null
 from .spectrum_pointing import pointing_offset
-from .survey import OBJECT_ID_PATTERNS
+from .survey import OBJECT_ID_PATTERNS, ROMAN_TRANSIENT_ID_PATTERN
 
 env, cfg = load_env()
 
@@ -32,10 +33,16 @@ tns_url_dict = {
     "report": "api/set/bulk-report",
     "file_upload": "api/set/file-upload",
     "report_reply": "api/get/bulk-report-reply",
+    "values": "api/get/values",
     "groups": "groups",
 }
 
 log = make_log("tns_utils")
+
+tns_values_cache = Cache(
+    cache_dir=f"{cache_folder}/tns_values",
+    max_age=cfg.get("app.tns.values_cache_hours", 24) * 3600,
+)
 
 # IDs here: https://www.wis-tns.org/api/values
 
@@ -55,6 +62,7 @@ TNS_INSTRUMENT_IDS = {
     "lsstcomcam": 289,  # Rubin - LSSTComCam (commissioning camera)
     "ngps": 285,
     "ps1": [155, 257],
+    "roman": 312,
     "sedm": 149,
     "sprat": 156,
     "tspec": 109,
@@ -126,7 +134,10 @@ TNS_CLASSIFICATION_IDS = {
     "ic-norm": 5,
     "ib/c": 6,
     "ic-bl": 7,
+    "ia-ca-rich": 118,
     "ib-ca-rich": 115,
+    "ic-ca-rich": 117,
+    "ib/c-ca-rich": 116,
     "ca-rich": 115,
     "ibn": 9,
     "type ii": 10,
@@ -276,6 +287,14 @@ SNCOSMO_TO_TNSFILTER = {
     "lssti": 163,
     "lsstz": 164,
     "lssty": 165,
+    "f062": 180,
+    "f087": 181,
+    "f106": 182,
+    "f129": 183,
+    "f158": 184,
+    "f184": 185,
+    "f213": 186,
+    "f146": 187,
 }
 
 WFST_SNCOSMO_TO_TNSFILTER = {
@@ -297,6 +316,10 @@ SURVEYS = {
     "ZTF": {"discovery_data_source_id": 48, "regex": OBJECT_ID_PATTERNS["ZTF"]},
     "DECAM": {"discovery_data_source_id": 88, "regex": OBJECT_ID_PATTERNS["DECAM"]},
     "LSST": {"discovery_data_source_id": 165, "regex": OBJECT_ID_PATTERNS["LSST"]},
+    "ROMAN": {
+        "discovery_data_source_id": 228,
+        "regex": f"{OBJECT_ID_PATTERNS['ROMAN']}|{ROMAN_TRANSIENT_ID_PATTERN}",
+    },
 }
 
 
@@ -326,6 +349,8 @@ def get_tns_object_id_and_data_source_id(obj_id, photometry):
         survey = SURVEYS["ZTF"]
     elif re.match(SURVEYS["DECAM"]["regex"], obj_id):
         survey = SURVEYS["DECAM"]
+    elif re.match(SURVEYS["ROMAN"]["regex"], obj_id):
+        survey = SURVEYS["ROMAN"]
     else:  # Accept various input formats for Rubin/LSST object IDs and normalize to the TNS-friendly format
         survey = SURVEYS["LSST"]
 
@@ -441,6 +466,43 @@ def _tns_request(
         )
         time.sleep(retry_delay)
     return r
+
+
+def get_tns_values(refresh_cache=False):
+    """Return the TNS lists of groups, instruments, filters and object types, keyed by TNS ID."""
+    cached = None if refresh_cache else tns_values_cache["values"]
+    if cached is not None:
+        return json.loads(cached.read_bytes())
+
+    r = requests.post(
+        get_tns_url("values"),
+        headers=get_tns_headers(cfg["app.tns.bot_id"], cfg["app.tns.bot_name"]),
+        data={"api_key": cfg["app.tns.api_key"]},
+        timeout=30,
+    )
+    r.raise_for_status()
+    data = r.json()["data"]
+    values = {
+        key: data.get(key, {})
+        for key in ("groups", "instruments", "filters", "objtypes")
+    }
+    tns_values_cache["values"] = json.dumps(values).encode()
+
+    hardcoded = {
+        "groups": [s["discovery_data_source_id"] for s in SURVEYS.values()],
+        "instruments": [
+            i
+            for ids in TNS_INSTRUMENT_IDS.values()
+            for i in (ids if isinstance(ids, list) else [ids])
+        ],
+        "filters": list(SNCOSMO_TO_TNSFILTER.values()),
+        "objtypes": list(TNS_CLASSIFICATION_IDS.values()),
+    }
+    for key, ids in hardcoded.items():
+        unknown = sorted({i for i in ids if str(i) not in values[key]})
+        if unknown:
+            log(f"TNS no longer lists these {key} IDs used by SkyPortal: {unknown}")
+    return values
 
 
 def get_recent_TNS(api_key, headers, public_timestamp, get_data=True):

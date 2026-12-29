@@ -24,6 +24,10 @@ export interface TrackEpoch {
   png?: string | null;
 }
 
+export interface ITFOutlook {
+  identification_refusal: string | null;
+}
+
 export interface TrackLookup {
   id: string;
   n_detections: number | null;
@@ -59,6 +63,7 @@ export interface TrackLookup {
   members_withheld: number;
   other_surveys: Record<string, number>;
   known_object?: KnownObjectVerdict | null;
+  itf?: ITFOutlook | null;
 }
 
 export interface TrackMPCSubmission {
@@ -68,15 +73,18 @@ export interface TrackMPCSubmission {
   submitter: string | null;
   mpc_status: string | null;
   mpc_submission_id: string | null;
+  mpc_identification_status: string | null;
   created_at: string;
 }
 
 export interface TrackMPCPreview {
   submissions: TrackMPCSubmission[];
+  sharing_service_id?: number;
   psv?: string;
   submitter?: string;
   submitters?: string[];
   members_withheld?: number;
+  itf?: ITFOutlook | null;
 }
 
 /** An epoch whose pixels were measured. Geometry-only results have neither. */

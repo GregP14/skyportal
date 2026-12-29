@@ -32,6 +32,7 @@ from ...models import (
     ObservationPlanRequest,
     Photometry,
 )
+from ...models.photometry import REDUCED_IMAGE_ORIGIN
 from ...utils.assistant import is_enabled as assistant_enabled
 from ...utils.atels import (
     build_atel_template_draft,
@@ -590,9 +591,7 @@ class GcnPublicationReportHandler(BaseHandler):
             record_group_id = _gcn_draft_record_group_id(
                 self.associated_user_object, body.group_ids
             )
-            if record_group_id not in {
-                g.id for g in self.current_user.accessible_groups
-            }:
+            if record_group_id not in await self.accessible_group_ids(session):
                 return self.error(
                     f"Cannot save the draft record to group {record_group_id}.",
                     status=400,
@@ -776,6 +775,7 @@ class GcnPublicationReportHandler(BaseHandler):
                         Photometry.obj_id == crow.obj_id,
                         Photometry.mag.isnot(None),
                         Photometry.mjd < event_mjd,
+                        Photometry.origin.is_distinct_from(REDUCED_IMAGE_ORIGIN),
                     )
                     if effective_group_ids:
                         pre_trig_stmt = pre_trig_stmt.where(

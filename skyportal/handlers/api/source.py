@@ -15,7 +15,6 @@ import arrow
 import astropy
 import astropy.units as u
 import conesearch_alchemy as ca
-import healpix_alchemy as ha
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -108,6 +107,7 @@ from ...utils.data_access import (
     auto_source_publishing_async,
 )
 from ...utils.embedding_store import delete_embedding
+from ...utils.http import redact
 from ...utils.naive_datetime import UTCTZnaiveDateTime, utcnow_naive
 from ...utils.offset import (
     ALL_NGPS_SNCOSMO_BANDS,
@@ -119,6 +119,7 @@ from ...utils.offset import (
     source_image_parameters,
 )
 from ...utils.parse import get_page_and_n_per_page
+from ...utils.reasoning_ledger_db import get_provenance_map_async
 from ...utils.scout_ephemeris import (
     position_at as scout_position_at,
 )
@@ -145,7 +146,7 @@ from ..base import BaseHandler
 from .broker import get_gaia_broker
 from .candidate.candidate import (
     serialize_comment,
-    update_healpix_if_relevant,
+    update_healpix,
     update_redshift_history_if_relevant,
     update_summary_history_if_relevant,
     update_withhold_from_tns_if_relevant,
@@ -473,7 +474,7 @@ async def get_source(
                     for transaction in req.transactions:
                         try:
                             transactions.append(
-                                json.loads(transaction.response["content"])
+                                redact(json.loads(transaction.response["content"]))
                             )
                         except Exception:
                             continue
@@ -636,8 +637,14 @@ async def get_source(
             .where(Comment.channel.is_(None))
         )
         comments = comments_result.unique().all()
+        provenance_map = await get_provenance_map_async(
+            session, "comment", [c.id for c in comments]
+        )
         source_info["comments"] = sorted(
-            map(serialize_comment, comments),
+            (
+                {**serialize_comment(c), "provenance": provenance_map.get(str(c.id))}
+                for c in comments
+            ),
             key=lambda x: x["created_at"],
             reverse=True,
         )
@@ -746,13 +753,14 @@ async def get_source(
                 options=[
                     selectinload(Photometry.instrument).load_only(Instrument.name),
                     selectinload(Photometry.groups),
+                    selectinload(Photometry.streams),
                 ],
             ).where(Photometry.obj_id == obj_id)
         )
         photometry = photometry_result.unique().all()
         await load_readable_annotations(session, photometry)
         source_info["photometry"] = [
-            serialize(phot, "ab", "both") for phot in photometry
+            serialize(phot, "ab", "both", stream=True) for phot in photometry
         ]
         if deduplicate_photometry and len(source_info["photometry"]) > 0:
             df_phot = pd.DataFrame.from_records(source_info["photometry"])
@@ -845,6 +853,7 @@ async def get_source(
             ObjTag.select(user)
             .options(
                 selectinload(ObjTag.objtagoption),
+                selectinload(ObjTag.author),
                 selectinload(ObjTag.groups),
             )
             .where(ObjTag.obj_id.in_(aggregated_obj_ids))
@@ -1228,8 +1237,7 @@ async def post_source_async(data, user_id, session, refresh_source=True):
     else:
         obj = existing_obj
 
-    if ra is not None and dec is not None:
-        obj.healpix = ha.constants.HPX.lonlat_to_healpix(ra * u.deg, dec * u.deg)
+    update_healpix(obj)
 
     groups_result = await session.scalars(
         Group.select(user).where(Group.id.in_(group_ids))
@@ -1514,9 +1522,7 @@ def post_source(data, user_id, session, refresh_source=True):
     else:
         obj = existing_obj
 
-    if ra is not None and dec is not None:
-        # This adds a healpix index for a new object being created
-        obj.healpix = ha.constants.HPX.lonlat_to_healpix(ra * u.deg, dec * u.deg)
+    update_healpix(obj)
 
     groups = session.scalars(Group.select(user).where(Group.id.in_(group_ids))).all()
     if not groups:
@@ -1824,7 +1830,6 @@ class SourceHandler(BaseHandler):
                     "spatialCatalogEntryName must be defined if spatialCatalogName is as well"
                 )
 
-        user_accessible_group_ids = [g.id for g in self.current_user.accessible_groups]
         is_token_request = isinstance(self.current_user, Token)
 
         if obj_id is not None:
@@ -1876,6 +1881,7 @@ class SourceHandler(BaseHandler):
                 return self.success(data=source_info)
 
         async with self.AsyncSession() as session:
+            user_accessible_group_ids = await self.accessible_group_ids(session)
             try:
                 query_results = await get_sources(
                     self.associated_user_object.id,
@@ -1921,6 +1927,7 @@ class SourceHandler(BaseHandler):
                     has_no_tns_name=query.hasNoTNSname,
                     is_roid=query.isRoid,
                     is_not_roid=query.isNotRoid,
+                    moving_objects=query.movingObjects,
                     has_been_labelled=query.hasBeenLabelled,
                     has_not_been_labelled=query.hasNotBeenLabelled,
                     current_user_labeller=query.currentUserLabeller,
@@ -2149,7 +2156,7 @@ class SourceHandler(BaseHandler):
                 # The stored vector describes the summary it was made from.
                 await session.execute(delete_embedding(obj.id))
 
-            update_healpix_if_relevant(data, obj)
+            update_healpix(obj)
 
             await session.merge(obj)
             await session.commit()

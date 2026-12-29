@@ -21,6 +21,11 @@ from .annotation_services import (
     SpherexQueryHandler,
     VizierQueryHandler,
 )
+from .anomaly_queue import (
+    AnomalyQueueHandler,
+    AnomalyQueuesHandler,
+    AnomalyReviewHandler,
+)
 from .assistant import (
     AssistantConversationHandler,
     AssistantMessageHandler,
@@ -53,9 +58,13 @@ from .broker import (
 )
 from .broker_apis import BrokerAPIsHandler
 from .campaign import (
+    CampaignDataProductHandler,
     CampaignDecisionHandler,
     CampaignHandler,
+    CampaignPlanFromDefaultHandler,
     CampaignPlanHandler,
+    CampaignPlanSubscriptionHandler,
+    CampaignPlanSubscriptionListHandler,
 )
 from .candidate.candidate import BulkDeleteCandidatesHandler, CandidateHandler
 from .candidate.candidate_filter import CandidateFilterHandler
@@ -185,6 +194,7 @@ from .group_sync_link import (
     GroupSyncLinkAcceptHandler,
     GroupSyncLinkHandler,
     GroupSyncLinkRejectHandler,
+    SyncCopyHandler,
     SyncLinkAcceptedHandler,
     SyncLinkProposeHandler,
     SyncLinkRejectedHandler,
@@ -228,6 +238,7 @@ from .observation import (
     ObservationASCIIFileHandler,
     ObservationExternalAPIHandler,
     ObservationHandler,
+    ObservationQualityHandler,
     ObservationSimSurveyHandler,
     ObservationSimSurveyPlotHandler,
     ObservationTreasureMapHandler,
@@ -279,9 +290,11 @@ from .priority_score import (
 from .public_group import PublicGroupHandler
 from .public_pages.public_release import PublicReleaseHandler
 from .public_pages.public_source_page import PublicSourcePageHandler
+from .reasoning_ledger import ReasoningLedgerHandler
 from .recurring_api import RecurringAPIHandler
 from .reminder import ReminderHandler
 from .roles import RoleHandler, UserRoleHandler
+from .roman_coverage import RomanCoverageHandler
 from .scout import ScoutEphemerisHandler  # noqa: F401
 from .sharing import SharingHandler
 from .sharing_service.publication_reports import PublicationReportsHandler
@@ -299,6 +312,7 @@ from .sharing_service.sharing_service_submission import (
     SharingServiceSubmissionHandler,
 )
 from .sharing_service.tns_classifications import TNSClassificationsHandler
+from .sharing_service.tns_values import TNSValuesHandler
 from .shift import ShiftHandler, ShiftSummary, ShiftUserHandler
 from .similarity import (
     MoreLikeThisHandler,
@@ -318,6 +332,13 @@ from .source import (
 )
 from .source_exists import SourceExistsHandler
 from .source_groups import SourceGroupsHandler
+from .source_highlight import (
+    AstroNoteHighlightHandler,
+    GcnEventHighlightHandler,
+    SourceHighlightHandler,
+    SourcePredictionHandler,
+    SourceReactionHandler,
+)
 from .source_interest import SourceInterestHandler, SourceInterestListHandler
 from .source_labels import SourceLabelsHandler
 from .source_position_search import SourcePositionSearchHandler

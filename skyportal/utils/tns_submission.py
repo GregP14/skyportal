@@ -20,6 +20,10 @@ from skyportal.models import (
 )
 from skyportal.utils.http import serialize_requests_response
 from skyportal.utils.parse import is_null
+from skyportal.utils.survey import (
+    SPACE_BASED_ID_PATTERNS,
+    SPACE_BASED_MATCH_RADIUS_ARCSEC,
+)
 from skyportal.utils.tns import (
     SNCOSMO_TO_TNSFILTER,
     SURVEYS,
@@ -62,7 +66,7 @@ def apply_existing_tns_report_rules(
         If None, uses submission_request.obj_id.
     """
     # if the sharing service is set up to only report objects to TNS if they are not already there,
-    # we check if an object is already on TNS (within 2 arcsec of the object's position)
+    # we check if an object is already on TNS (by name, or also by position for Roman)
     # and if it is, we skip the submission
     # otherwise, we submit as long as there are no reports with the same internal source name
     # (i.e. the same obj_id from the same survey)
@@ -81,6 +85,17 @@ def apply_existing_tns_report_rules(
     _, existing_tns_name = get_IAUname(
         altdata["api_key"], tns_headers, obj_id=tns_internal_name, closest=True
     )
+    if existing_tns_name is None and any(
+        re.match(pattern, obj_id) for pattern in SPACE_BASED_ID_PATTERNS
+    ):
+        _, existing_tns_name = get_IAUname(
+            altdata["api_key"],
+            tns_headers,
+            ra=submission_request.obj.ra,
+            dec=submission_request.obj.dec,
+            radius=SPACE_BASED_MATCH_RADIUS_ARCSEC,
+            closest=True,
+        )
     if existing_tns_name is not None:
         if not sharing_service.publish_existing_tns_objects:
             raise TNSWarning(f"{obj_id} already posted to TNS as {existing_tns_name}.")
@@ -244,7 +259,7 @@ def build_tns_report(
     at_report = {
         "ra": {"value": obj.ra},
         "dec": {"value": obj.dec},
-        "reporting_group_id": sharing_service.tns_source_group_id,
+        "reporting_group_id": sharing_service.tns_reporting_group_id,
         "discovery_data_source_id": tns_data_source_id,
         "internal_name_format": {
             "prefix": phot_first["instrument_value"],
@@ -257,7 +272,7 @@ def build_tns_report(
             "%Y-%m-%d %H:%M:%S.%f"
         ),
         "at_type": 1,  # allow other options?
-        "proprietary_period_groups": [sharing_service.tns_source_group_id],
+        "proprietary_period_groups": [sharing_service.tns_reporting_group_id],
         "proprietary_period": proprietary_period,
         "non_detection": non_detection,
         "photometry": {"photometry_group": {"0": phot_first}},
@@ -420,7 +435,7 @@ def build_tns_classification_report(
         "classifier": classifiers,
         "objtypeid": objtypeid,
         "redshift": redshift if redshift is not None else "",
-        "groupid": sharing_service.tns_source_group_id,
+        "groupid": sharing_service.tns_reporting_group_id,
         "remarks": remarks or "",
         "spectra": {"spectra-group": {"0": spectrum_entry}},
     }
