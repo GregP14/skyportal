@@ -38,6 +38,7 @@ DEFAULT_PRIVATE_KEYWORDS = (
     "partnership",
     "caltech",
 )
+DEFAULT_TRUSTED_PRIVATE_HOSTS = ("ellm.nrp-nautilus.io",)
 
 
 class ScanError(Exception):
@@ -45,7 +46,7 @@ class ScanError(Exception):
 
 
 class PrivacyViolationError(ScanError):
-    """Raised when private alert data would be sent to a non-local LLM endpoint."""
+    """Raised when private alert data would be sent to an untrusted external LLM endpoint."""
 
 
 @dataclass(frozen=True)
@@ -75,8 +76,9 @@ class LLMProviderConfig:
     local_api_key: str = "ollama"
     local_model: str | None = None
     timeout: float = 360.0
-    max_tokens: int = 400
+    max_tokens: int = 2048
     temperature: float = 0.1
+    trusted_private_hosts: tuple[str, ...] = DEFAULT_TRUSTED_PRIVATE_HOSTS
 
 
 ModelCallable = Callable[[list[dict[str, Any]]], str]
@@ -102,6 +104,19 @@ def is_local_url(url: str) -> bool:
         if len(parts) >= 2 and parts[1].isdigit() and 16 <= int(parts[1]) <= 31:
             return True
     return False
+
+
+def is_trusted_private_url(
+    url: str,
+    trusted_hosts: tuple[str, ...] = DEFAULT_TRUSTED_PRIVATE_HOSTS,
+) -> bool:
+    """Return True if URL is local or an HTTPS trusted academic endpoint (e.g., NRP)."""
+    if is_local_url(url):
+        return True
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    allowed = {h.strip().lower() for h in trusted_hosts if h and h.strip()}
+    return parsed.scheme == "https" and host in allowed
 
 
 def detect_private_data(
@@ -178,22 +193,44 @@ def load_llm_config(skyportal_cfg: dict[str, Any] | None = None) -> LLMProviderC
         os.environ.get("SCANNING_LLM_MODEL")
         or assistant_cfg.get("scanning_model")
         or assistant_cfg.get("model")
-        or "qwen2.5-vl"
+        or "vision"
     )
-    local_base_url = (
+    raw_trusted = os.environ.get("SCANNING_TRUSTED_PRIVATE_HOSTS")
+    if raw_trusted is not None:
+        trusted_private_hosts = tuple(
+            h.strip().lower() for h in raw_trusted.split(",") if h.strip()
+        )
+    elif isinstance(assistant_cfg.get("scanning_trusted_hosts"), (list, tuple)):
+        trusted_private_hosts = tuple(
+            str(h).strip().lower()
+            for h in assistant_cfg["scanning_trusted_hosts"]
+            if str(h).strip()
+        )
+    else:
+        trusted_private_hosts = DEFAULT_TRUSTED_PRIVATE_HOSTS
+
+    explicit_local_url = (
         os.environ.get("SCANNING_LOCAL_BASE_URL")
         or assistant_cfg.get("local_base_url")
-        or (base_url if is_local_url(base_url) else None)
     )
-    local_api_key = (
+    use_base_for_private = not explicit_local_url and is_trusted_private_url(
+        str(base_url), trusted_private_hosts
+    )
+    local_base_url = explicit_local_url or (base_url if use_base_for_private else None)
+    explicit_local_key = (
         os.environ.get("SCANNING_LOCAL_API_KEY")
         or assistant_cfg.get("local_api_key")
-        or "ollama"
     )
+    if explicit_local_key:
+        local_api_key = explicit_local_key
+    elif use_base_for_private and not is_local_url(str(base_url)):
+        local_api_key = api_key
+    else:
+        local_api_key = "ollama"
     local_model = (
         os.environ.get("SCANNING_LOCAL_MODEL")
         or assistant_cfg.get("local_model")
-        or (model if is_local_url(base_url) else None)
+        or (model if use_base_for_private else None)
     )
 
     env_timeout = os.environ.get("SCANNING_LLM_TIMEOUT")
@@ -206,6 +243,14 @@ def load_llm_config(skyportal_cfg: dict[str, Any] | None = None) -> LLMProviderC
     else:
         raw_timeout = 360.0
 
+    env_max_tokens = os.environ.get("SCANNING_LLM_MAX_TOKENS")
+    if env_max_tokens not in (None, ""):
+        raw_max_tokens = env_max_tokens
+    elif assistant_cfg.get("scanning_max_tokens") is not None:
+        raw_max_tokens = assistant_cfg["scanning_max_tokens"]
+    else:
+        raw_max_tokens = 2048
+
     return LLMProviderConfig(
         base_url=str(base_url).rstrip("/"),
         api_key=str(api_key),
@@ -214,6 +259,8 @@ def load_llm_config(skyportal_cfg: dict[str, Any] | None = None) -> LLMProviderC
         local_api_key=str(local_api_key),
         local_model=str(local_model) if local_model else None,
         timeout=float(raw_timeout),
+        max_tokens=int(raw_max_tokens),
+        trusted_private_hosts=trusted_private_hosts,
     )
 
 
@@ -619,23 +666,33 @@ def call_multimodal_model(
 ) -> str:
     """Send multimodal messages to either the local VLM (for private data) or configured endpoint."""
     if is_private:
-        if not llm_config.local_base_url or not llm_config.local_model:
+        if llm_config.local_base_url and llm_config.local_model:
+            target_url = llm_config.local_base_url
+            target_key = llm_config.local_api_key
+            target_model = llm_config.local_model
+        elif is_trusted_private_url(
+            llm_config.base_url, llm_config.trusted_private_hosts
+        ):
+            target_url = llm_config.base_url
+            target_key = llm_config.api_key
+            target_model = llm_config.model
+        else:
             raise PrivacyViolationError(
                 "Candidate contains private stream metadata (e.g., GRAMMA/Caltech), "
-                "but no local VLM endpoint (SCANNING_LOCAL_BASE_URL / SCANNING_LOCAL_MODEL) "
-                "is configured. Refusing to send private data to an external server."
+                "but neither a local VLM endpoint nor a trusted academic HTTPS endpoint "
+                "(e.g., ellm.nrp-nautilus.io) is configured. Refusing to send private data "
+                "to an untrusted external server."
             )
-        target_url = llm_config.local_base_url
-        target_key = llm_config.local_api_key
-        target_model = llm_config.local_model
     else:
         target_url = llm_config.base_url
         target_key = llm_config.api_key
         target_model = llm_config.model
 
-    if is_private and not is_local_url(target_url):
+    if is_private and not is_trusted_private_url(
+        target_url, llm_config.trusted_private_hosts
+    ):
         raise PrivacyViolationError(
-            f"Refusing to send private candidate data to non-local URL: {target_url}"
+            f"Refusing to send private candidate data to untrusted URL: {target_url}"
         )
 
     endpoint = f"{target_url.rstrip('/')}/chat/completions"
@@ -660,8 +717,18 @@ def call_multimodal_model(
         raise ValueError(f"Empty choices returned by VLM endpoint {endpoint}")
     message = choices[0].get("message") or {}
     content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
+        )
     if not isinstance(content, str) or not content.strip():
-        raise ValueError(f"Empty message content returned by VLM endpoint {endpoint}")
+        finish_reason = choices[0].get("finish_reason")
+        reasoning_len = len(message.get("reasoning_content") or message.get("reasoning") or "")
+        raise ValueError(
+            f"Empty message content returned by VLM endpoint {endpoint} "
+            f"(finish_reason={finish_reason}, reasoning_len={reasoning_len}, "
+            f"max_tokens={llm_config.max_tokens})"
+        )
     return content
 
 

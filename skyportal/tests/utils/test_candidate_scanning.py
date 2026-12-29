@@ -16,7 +16,9 @@ from skyportal.utils.candidate_scanning import (
     LLMProviderConfig,
     PrivacyViolationError,
     ScoringPolicy,
+    call_multimodal_model,
     compute_scan_score,
+    is_trusted_private_url,
     detect_private_data,
     extract_annotation_score,
     load_llm_config,
@@ -234,9 +236,9 @@ def test_privacy_guard_blocks_external_endpoint_for_gramma(tmp_path: Path):
     assert any("gramma" in r.lower() for r in reasons)
 
     external_only_cfg = LLMProviderConfig(
-        base_url="https://ellm.nrp-nautilus.io/v1",
+        base_url="https://api.openai.com/v1",
         api_key="test-key",
-        model="qwen2.5-vl",
+        model="gpt-4o",
         local_base_url=None,
         local_model=None,
     )
@@ -352,3 +354,48 @@ def test_load_llm_config_timeout_precedence(monkeypatch):
         {"app.assistant": {"request_timeout": 300, "scanning_timeout": 420}}
     )
     assert cfg_env.timeout == 180.0
+
+
+def test_private_data_allows_trusted_nrp_https_and_blocks_untrusted():
+    assert is_trusted_private_url("http://localhost:11434/v1") is True
+    assert is_trusted_private_url("https://ellm.nrp-nautilus.io/v1") is True
+    assert is_trusted_private_url("http://ellm.nrp-nautilus.io/v1") is False
+    assert is_trusted_private_url("https://api.openai.com/v1") is False
+
+    nrp_cfg = LLMProviderConfig(
+        base_url="https://ellm.nrp-nautilus.io/v1",
+        api_key="nrp-secret-key",
+        model="qwen2.5-vl",
+        local_base_url=None,
+        local_model=None,
+    )
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {"choices": [{"message": {"content": "ok"}}]}
+
+    with patch("skyportal.utils.candidate_scanning.requests.post", return_value=mock_resp) as mock_post:
+        out = call_multimodal_model(
+            [{"role": "user", "content": "test"}],
+            llm_config=nrp_cfg,
+            is_private=True,
+        )
+
+    assert out == "ok"
+    mock_post.assert_called_once()
+    called_url = mock_post.call_args.args[0]
+    called_headers = mock_post.call_args.kwargs["headers"]
+    assert called_url == "https://ellm.nrp-nautilus.io/v1/chat/completions"
+    assert called_headers["Authorization"] == "Bearer nrp-secret-key"
+
+    http_nrp_cfg = LLMProviderConfig(
+        base_url="http://ellm.nrp-nautilus.io/v1",
+        api_key="nrp-secret-key",
+        model="qwen2.5-vl",
+        local_base_url=None,
+        local_model=None,
+    )
+    with pytest.raises(PrivacyViolationError):
+        call_multimodal_model(
+            [{"role": "user", "content": "test"}],
+            llm_config=http_nrp_cfg,
+            is_private=True,
+        )
