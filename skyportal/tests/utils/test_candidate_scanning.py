@@ -424,7 +424,7 @@ def test_kilonova_triage_photometry_first_and_tags(tmp_path: Path):
     ]
     phot_summary = summarize_photometry(
         photometry,
-        photstats=[{"rise_rate": -0.5, "decay_rate": 0.7, "time_to_non_detection": 1.0}],
+        photstats=[{"rise_rate": 0.5, "decay_rate": -0.7, "time_to_non_detection": 1.0}],
         dm=35.5,
     )
     assert "Pre-detection limits:" in phot_summary
@@ -522,3 +522,23 @@ def test_non_thinking_flag_passed_to_vlm(monkeypatch):
         [{"role": "user", "content": "hi"}], llm_config=cfg, is_private=True
     )
     assert captured_payload.get("chat_template_kwargs") == {"enable_thinking": False}
+
+
+def test_summarize_photometry_harmonizes_photstat_sign_convention():
+    """Ensure SkyPortal PhotStat rates (-dmag/dt) are converted to dmag/dt (+ fading, - brightening)."""
+    photometry = [
+        {"mjd": 60000.0, "filter": "ztfg", "mag": 20.0, "magerr": 0.08},
+        {"mjd": 60002.0, "filter": "ztfg", "mag": 18.0, "magerr": 0.05},
+        {"mjd": 60004.0, "filter": "ztfg", "mag": 19.4, "magerr": 0.07},
+    ]
+    # SkyPortal PhotStat formulas:
+    # rise_rate = -(18.0 - 20.0) / (60002 - 60000) = +1.0 (brightening)
+    # decay_rate = -(18.0 - 19.4) / (60002 - 60004) = -0.7 (fading)
+    summary = summarize_photometry(
+        photometry,
+        photstats=[{"rise_rate": 1.0, "decay_rate": -0.7}],
+    )
+    assert "post_peak_fade=+0.70 mag/d" in summary
+    assert "rise_dmag_dt=-1.000 mag/d" in summary
+    assert "decay_dmag_dt=+0.700 mag/d" in summary
+    assert "(dmag/dt: + fading, - brightening)" in summary

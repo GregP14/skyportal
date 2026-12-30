@@ -650,7 +650,10 @@ def summarize_photometry(
                 f"{bname} (n={len(pts)}, span={b_span:.1f}d, first={b_first[1]:.2f}, "
                 f"peak={b_peak[1]:.2f}, last={b_last[1]:.2f}{rate_str})"
             )
-        lines.append("Per-band photometry: " + " | ".join(band_summaries))
+        lines.append(
+            "Per-band photometry (dmag/dt: + fading, - brightening): "
+            + " | ".join(band_summaries)
+        )
 
         # Multi-band near-simultaneous color evolution (within 1.0 day)
         color_pairs = (("g", "r"), ("g", "i"), ("r", "i"), ("r", "z"))
@@ -705,25 +708,35 @@ def summarize_photometry(
             timeline_items.append(f"t={d_mjd - first_mjd:+.1f}d {d_filt}={d_mag:.2f}{err_s}")
         lines.append("Key epochs (dt from 1st det): " + ", ".join(timeline_items))
 
-    # PhotStat summary (SkyPortal / Fritz pre-computed statistics)
+    # PhotStat summary (SkyPortal / Fritz pre-computed statistics).
+    # Note: SkyPortal PhotStat defines rise_rate and decay_rate as -d(mag)/dt
+    # (positive = brightening, negative = fading). We negate both here to match
+    # our per-band d(mag)/dt convention (+ = fading, - = brightening).
     if photstats:
         ps = photstats[0] if isinstance(photstats[0], dict) else {}
         ps_parts: list[str] = []
-        for key, label, fmt in (
-            ("num_det_global", "num_det", "{:.0f}"),
-            ("num_det_no_forced_phot_global", "num_det_no_fp", "{:.0f}"),
-            ("rise_rate", "rise_rate_mag_per_d", "{:+.3f}"),
-            ("decay_rate", "decay_rate_mag_per_d", "{:+.3f}"),
-            ("mean_color", "mean_color", "{:+.2f}"),
-            ("time_to_non_detection", "time_to_non_det_d", "{:.2f}"),
-            ("deepest_limit_global", "deepest_lim", "{:.2f}"),
-            ("mag_rms_global", "mag_rms", "{:.2f}"),
+        for key, label, fmt, sign in (
+            ("num_det_global", "num_det", "{:.0f}", 1.0),
+            ("num_det_no_forced_phot_global", "num_det_no_fp", "{:.0f}", 1.0),
+            ("rise_rate", "rise_dmag_dt", "{:+.3f} mag/d", -1.0),
+            ("decay_rate", "decay_dmag_dt", "{:+.3f} mag/d", -1.0),
+            ("mean_color", "mean_color", "{:+.2f}", 1.0),
+            ("time_to_non_detection", "time_to_non_det_d", "{:.2f}", 1.0),
+            ("deepest_limit_global", "deepest_lim", "{:.2f}", 1.0),
+            ("mag_rms_global", "mag_rms", "{:.2f}", 1.0),
         ):
             val = ps.get(key)
             if isinstance(val, (int, float)) and not isinstance(val, bool):
-                ps_parts.append(f"{label}={fmt.format(float(val))}")
+                fval = sign * float(val)
+                if fval == 0.0:
+                    fval = 0.0
+                ps_parts.append(f"{label}={fmt.format(fval)}")
         if ps_parts:
-            lines.append("PhotStats: " + ", ".join(ps_parts))
+            lines.append(
+                "PhotStats: "
+                + ", ".join(ps_parts)
+                + " (dmag/dt: + fading, - brightening)"
+            )
 
     return "\n".join(lines)
 
