@@ -575,3 +575,55 @@ def test_call_multimodal_model_sends_json_object_and_falls_back():
     second_payload = mock_post.call_args_list[1].kwargs["json"]
     assert first_payload["response_format"] == {"type": "json_object"}
     assert "response_format" not in second_payload
+
+
+def test_parse_model_response_phenomenon_word_boundaries():
+    """Ensure AGN/CV wording is not misclassified as Supernova via substring matches."""
+    payload = json.dumps(
+        {
+            "key_evidence": ["Nuclear persistent flare."],
+            "clean_point_source": True,
+            "defects": [],
+            "justification": "Non-SN nuclear variability consistent with an AGN flare.",
+            "likely_phenomenon": "Non-SN AGN flare",
+            "recommended_tag": "notIcare",
+            "confidence": "high",
+            "scanner_comment": "[notIcare | AGN / Nuclear] Nuclear erratic flare.",
+        }
+    )
+    parsed = parse_model_response(payload)
+    assert parsed["likely_phenomenon"] == "AGN / Nuclear"
+    assert parsed["recommended_tag"] == "notIcare"
+
+
+def test_summarize_photometry_filters_low_snr_forced_phot():
+    """Ensure low-SNR forced photometry noise (SNR < 3 / magerr > 0.362) is demoted to upper limits."""
+    phot = [
+        {"mjd": 60500.0, "filter": "lsstr", "mag": 32.67, "magerr": 1969.2, "snr": 0.0005, "limiting_mag": 24.5},
+        {"mjd": 60501.0, "filter": "lsstr", "mag": 19.24, "magerr": 0.45, "snr": 2.41, "limiting_mag": 23.8},
+        {"mjd": 60502.0, "filter": "lssti", "mag": 20.16, "magerr": 0.20, "snr": 5.47},
+        {"mjd": 60504.0, "filter": "lssti", "mag": 20.40, "magerr": 0.18, "snr": 6.0},
+    ]
+    summary = summarize_photometry(phot)
+    assert "2 detections (2 upper limits)" in summary
+    assert "32.67" not in summary
+    assert "19.24" not in summary
+
+
+def test_summarize_annotations_suppresses_distant_jpl_sbident():
+    """Ensure distant JPL-sbident matches (>= 15 arcsec) hide unrelated asteroid names."""
+    anns = [
+        {
+            "origin": "JPL-sbident",
+            "data": {"sb_n_matches": 1, "sb_name": "126752 (2002 DR3)", "sb_offset_arcsec": 336, "sb_magnitude": 20},
+        },
+        {
+            "origin": "JPL-sbident",
+            "data": {"sb_n_matches": 1, "sb_name": "99999 (2020 AB)", "sb_offset_arcsec": 1.4, "sb_magnitude": 19.5},
+        },
+    ]
+    summary = summarize_annotations(anns)
+    assert "126752" not in summary
+    assert "no close Solar System match" in summary
+    assert "CLOSE SOLAR SYSTEM MATCH" in summary
+    assert "99999 (2020 AB)" in summary

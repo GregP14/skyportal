@@ -531,10 +531,42 @@ def summarize_photometry(
             magerr_f = None
 
         lim_mag = _get_field(point, "limiting_mag")
+        snr_raw = _get_field(point, "snr")
+        try:
+            snr_f = float(snr_raw) if snr_raw is not None else None
+        except (TypeError, ValueError):
+            snr_f = None
 
         if mag is not None:
             try:
-                detections.append((mjd_f, float(mag), magerr_f, filt, inst))
+                mag_f = float(mag)
+                # Reject low-SNR forced photometry noise (SNR < 3 corresponds to magerr > ~0.362)
+                low_snr = False
+                if snr_f is not None:
+                    low_snr = snr_f < 3.0
+                elif magerr_f is not None and magerr_f > 0:
+                    low_snr = magerr_f > 0.362
+                if not low_snr:
+                    detections.append((mjd_f, mag_f, magerr_f, filt, inst))
+                    continue
+                # Demote low-SNR forced photometry point to an upper limit when available
+                if lim_mag is not None:
+                    try:
+                        upper_limits.append((mjd_f, float(lim_mag), filt, inst))
+                    except (TypeError, ValueError):
+                        pass
+                else:
+                    fluxerr = _get_field(point, "fluxerr")
+                    zp_raw = _get_field(point, "zp")
+                    try:
+                        ferr = float(fluxerr) if fluxerr is not None else None
+                        zp_f = float(zp_raw) if zp_raw is not None else 23.9
+                        if ferr is not None and ferr > 0:
+                            upper_limits.append(
+                                (mjd_f, zp_f - 2.5 * math.log10(5.0 * ferr), filt, inst)
+                            )
+                    except (TypeError, ValueError):
+                        pass
                 continue
             except (TypeError, ValueError):
                 pass
@@ -780,6 +812,32 @@ def summarize_annotations(annotations: list[Any] | None, max_items: int = 12) ->
         if not isinstance(data, dict) or not data:
             lines.append(f"- {origin}")
             continue
+
+        # Normalize Solar System cross-matches (JPL-sbident) so distant unrelated bodies
+        # (>= 15 arcsec) cannot trigger false asteroid classifications.
+        if "sb_offset_arcsec" in data or "sb_n_matches" in data:
+            sb_n = data.get("sb_n_matches")
+            sb_off = data.get("sb_offset_arcsec")
+            if sb_n == 0:
+                lines.append(f"- {origin}: no Solar System match (sb_n_matches=0)")
+                continue
+            if isinstance(sb_off, (int, float)) and not isinstance(sb_off, bool):
+                off_f = float(sb_off)
+                if off_f >= 15.0:
+                    lines.append(
+                        f"- {origin}: no close Solar System match "
+                        f"(nearest cataloged body is {off_f:.1f} arcsec away, unrelated)"
+                    )
+                    continue
+                if 0.0 <= off_f < 5.0:
+                    sb_name = data.get("sb_name", "unknown")
+                    sb_mag = data.get("sb_magnitude")
+                    mag_s = f", mag={sb_mag}" if sb_mag is not None else ""
+                    lines.append(
+                        f"- {origin}: CLOSE SOLAR SYSTEM MATCH "
+                        f"(offset={off_f:.2f} arcsec, name={sb_name}{mag_s})"
+                    )
+                    continue
 
         # Filter out noisy numeric-only keys (e.g., raw circular/alert IDs)
         filtered_items = [
@@ -1042,17 +1100,18 @@ def build_scanning_messages(
         "    * Asteroid / Solar System: MPC_ASTEROID or close JPL-sbident match (sb_offset_arcsec < 5\"), "
         "or single-night moving object.\n"
         "    * Bogus / Artifact: prominent dipole, hot pixel, cosmic ray, or empty noise in SUB.\n\n"
-        "Respond ONLY with a valid JSON object matching this exact schema (no markdown outside JSON):\n"
+        "Respond ONLY with a valid JSON object matching this exact schema and key order "
+        "(analyze evidence BEFORE deciding the final phenomenon and tag; no markdown outside JSON):\n"
         "{\n"
-        '  "recommended_tag": "Icare" | "keepaneye" | "notIcare",\n'
-        '  "likely_phenomenon": "Kilonova candidate" | "Fast transient (uncertain)" | "Supernova" | '
-        '"CV / Galactic Star" | "AGN / Nuclear" | "Asteroid / Solar System" | "Bogus / Artifact",\n'
-        '  "confidence": "high" | "medium" | "low",\n'
+        '  "key_evidence": array of 2-4 concise bullet strings (start with photometry/rates/color, then context/classifiers, then cutouts),\n'
         '  "clean_point_source": boolean,\n'
         '  "defects": array of strings from ["hot_pixel", "saturation", "cosmic_ray", "bad_subtraction", "misalignment"],\n'
-        '  "key_evidence": array of 2-4 concise bullet strings (start with photometry/rates/color, then context/classifiers, then cutouts),\n'
-        '  "justification": string (2-3 concise astrophysical sentences explaining why this tag and phenomenon were chosen),\n'
-        '  "scanner_comment": string (one compact line ready to paste in Fritz, e.g. "[notIcare | Supernova] 75d slow fade (+0.04 mag/d), M_peak=-19.1, SN Ia.")\n'
+        '  "justification": string (2-3 concise astrophysical sentences synthesizing the evidence into the final classification),\n'
+        '  "likely_phenomenon": "Kilonova candidate" | "Fast transient (uncertain)" | "Supernova" | '
+        '"CV / Galactic Star" | "AGN / Nuclear" | "Asteroid / Solar System" | "Bogus / Artifact",\n'
+        '  "recommended_tag": "Icare" | "keepaneye" | "notIcare",\n'
+        '  "confidence": "high" | "medium" | "low",\n'
+        '  "scanner_comment": string (one compact line starting with "[<recommended_tag> | <likely_phenomenon>]" matching the exact fields above, e.g. "[notIcare | Supernova] 75d slow fade (+0.04 mag/d), M_peak=-19.1, SN Ia.")\n'
         "}\n"
         "Do not output any numerical score outside the JSON object."
     )
@@ -1256,21 +1315,21 @@ def parse_model_response(raw_text: str) -> dict[str, Any]:
         low_p = raw_phenom.strip().lower()
         likely_phenomenon = PHENOMENON_CANONICAL_MAP.get(low_p)
         if likely_phenomenon is None:
-            # Fuzzy fallback for minor model wording variations
-            if "kilonova" in low_p or low_p == "kn":
+            # Fuzzy fallback for minor model wording variations (word-bounded acronyms)
+            if "kilonova" in low_p or re.search(r"\bkn\b", low_p):
                 likely_phenomenon = "Kilonova candidate"
             elif "fast" in low_p or "uncertain" in low_p:
                 likely_phenomenon = "Fast transient (uncertain)"
-            elif "supernova" in low_p or "sn" in low_p:
-                likely_phenomenon = "Supernova"
-            elif "cv" in low_p or "star" in low_p or "galactic" in low_p:
-                likely_phenomenon = "CV / Galactic Star"
-            elif "agn" in low_p or "nuclear" in low_p or "qso" in low_p:
+            elif re.search(r"\bagn\b|\bqso\b", low_p) or "nuclear" in low_p:
                 likely_phenomenon = "AGN / Nuclear"
+            elif re.search(r"\bcv\b", low_p) or "star" in low_p or "galactic" in low_p:
+                likely_phenomenon = "CV / Galactic Star"
             elif "asteroid" in low_p or "solar" in low_p or "minor planet" in low_p:
                 likely_phenomenon = "Asteroid / Solar System"
             elif "bogus" in low_p or "artifact" in low_p:
                 likely_phenomenon = "Bogus / Artifact"
+            elif "supernova" in low_p or re.search(r"\bsn\b", low_p):
+                likely_phenomenon = "Supernova"
 
     raw_conf = parsed.get("confidence")
     confidence = "medium"
