@@ -542,3 +542,36 @@ def test_summarize_photometry_harmonizes_photstat_sign_convention():
     assert "rise_dmag_dt=-1.000 mag/d" in summary
     assert "decay_dmag_dt=+0.700 mag/d" in summary
     assert "(dmag/dt: + fading, - brightening)" in summary
+
+
+def test_call_multimodal_model_sends_json_object_and_falls_back():
+    """Verify response_format=json_object is sent and gracefully retried on HTTP 400."""
+    from skyportal.utils.candidate_scanning import call_multimodal_model
+
+    cfg = LLMProviderConfig(
+        base_url="https://ellm.nrp-nautilus.io/v1",
+        api_key="test-key",
+        model="qwen4-35b-a3b",
+    )
+    bad_resp = MagicMock(status_code=400)
+    ok_resp = MagicMock(status_code=200)
+    ok_resp.json.return_value = {
+        "choices": [{"message": {"content": '{"clean_point_source": true}'}}]
+    }
+
+    with patch(
+        "skyportal.utils.candidate_scanning.requests.post",
+        side_effect=[bad_resp, ok_resp],
+    ) as mock_post:
+        out = call_multimodal_model(
+            [{"role": "user", "content": "test"}],
+            llm_config=cfg,
+            is_private=True,
+        )
+
+    assert out == '{"clean_point_source": true}'
+    assert mock_post.call_count == 2
+    first_payload = mock_post.call_args_list[0].kwargs["json"]
+    second_payload = mock_post.call_args_list[1].kwargs["json"]
+    assert first_payload["response_format"] == {"type": "json_object"}
+    assert "response_format" not in second_payload

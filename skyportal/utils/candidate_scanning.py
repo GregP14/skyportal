@@ -1164,6 +1164,7 @@ def call_multimodal_model(
         "messages": messages,
         "temperature": llm_config.temperature,
         "max_tokens": llm_config.max_tokens,
+        "response_format": {"type": "json_object"},
     }
     if not llm_config.thinking:
         payload["chat_template_kwargs"] = {"enable_thinking": False}
@@ -1171,6 +1172,11 @@ def call_multimodal_model(
     response = requests.post(
         endpoint, headers=headers, json=payload, timeout=llm_config.timeout
     )
+    if getattr(response, "status_code", None) in (400, 422) and "response_format" in payload:
+        fallback_payload = {k: v for k, v in payload.items() if k != "response_format"}
+        response = requests.post(
+            endpoint, headers=headers, json=fallback_payload, timeout=llm_config.timeout
+        )
     response.raise_for_status()
     data = response.json()
     choices = data.get("choices") or []
